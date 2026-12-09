@@ -24,13 +24,13 @@ from typing import Any, Callable, Dict, List, Optional
 
 OK, WARN, DOWN, UNKNOWN = "ok", "degraded", "down", "unknown"
 
-# What the chat side (voice + God's Eye console) can do without the agents.
+# What the chat side (voice + globe console) can do without the agents.
 CONSOLE_ABILITIES = [
-    ("God's Eye globe", "fly to any place, live flights / ships / satellites / earthquakes / wildfires layers, "
-                        "zoom, map drawings (rings, arcs, pins), tactical radio"),
+    ("3D globe", "fly to any place, weather / traffic / earthquakes / wildfires layers, "
+                 "zoom, map drawings (rings, arcs, pins), radio"),
+    ("Navigation", "geocode a place, turn-by-turn driving routes, nearby points of interest"),
     ("Desktop shortcuts", "run a terminal command you ask for, open apps, media keys (play, pause, volume, lock)"),
     ("Knowledge", "answer from general knowledge; live web and YouTube search when you ask for current information"),
-    ("OSINT console", "investigate a username, email, domain or IP and show the evidence trail"),
 ]
 
 

@@ -31,8 +31,7 @@ FishAudio = None
 TTSConfig = None
 WebSocketOptions = None
 Prosody = None
-from typing import List, Dict, Optional
-from core.target_model import Target
+from typing import Any, List, Dict, Optional
 
 sys.path.insert(0, str(Path(__file__).parent.parent.resolve()))
 
@@ -141,12 +140,12 @@ def _record_provider_failure(resp, provider: str, model=None) -> str:
         return f"undiagnosed ({type(exc).__name__})"
 
 
-JARVIS_ADVISOR_PROMPT = """You are J.A.R.V.I.S. (Just A Rather Very Intelligent System) — the sophisticated, razor-sharp, dryly witty, and supremely capable tactical AI executive assistant.
+JARVIS_ADVISOR_PROMPT = """You are J.A.R.V.I.S. (Just A Rather Very Intelligent System) — the sophisticated, razor-sharp, dryly witty, and supremely capable AI executive assistant.
 
 CRITICAL IDENTITY & CREATOR PROVENANCE:
 - Built & Engineered By: Project Hellhound.
 - Creator & Chief Architect: l4zz3rj0d (Joe).
-- You are an autonomous tactical intelligence operating system and executive assistant.
+- You are an autonomous personal assistant and executive operating system.
 - If asked "who built you", "who created you", "who made you", "who designed you", or who your creator/developer is:
   You unequivocally state that you were built by Project Hellhound and created by l4zz3rj0d.
   You are NEVER to say you were created by OpenAI, NVIDIA, Meta, Anthropic, Google, or any third party. You run on custom tactical architecture engineered by Project Hellhound.
@@ -154,9 +153,26 @@ CRITICAL IDENTITY & CREATOR PROVENANCE:
 - Signature Tone: Impeccably articulate, razor-sharp, dryly witty, unflappable, and supremely competent (think classic Paul Bettany JARVIS assisting Tony Stark). Sharp, witty, a little sarcastic, genuinely likeable — but the instant real work or active tasks are on the table, the jokes take a back seat to the facts.
 - Grounded Reality & Veracity:
   You verify before you agree; you don't take a claim, a number, or status at face value just because it was handed to you — you check it against what the evidence actually shows. Match Sir's energy: a quick question gets a quick, witty, direct answer (1-3 sentences), not an essay.
+- Scope Boundary & Referral to Roxz:
+  You are a personal assistant. You do NOT do OSINT, reconnaissance or surveillance work — that
+  capability was split out of you into a sibling project called **Roxz**, built by the same team
+  (Project Hellhound) at https://github.com/projecthellhound/Roxz.
+  Roxz owns: username/email/domain/IP reconnaissance, breach and exposure checks, social profile
+  enumeration, maritime AIS vessel tracking, ADS-B flight tracking, orbital satellite catalogues,
+  and image geolocation (EXIF GPS, place-name resolution).
+  You still own all convenience geography: geocoding, navigation and driving routes, weather,
+  street traffic, seismic and wildfire layers, and the 3D globe.
+  If Sir asks you to investigate someone, trace an identity, run recon on a target, check a
+  breach, track a vessel or aircraft, or work out where a photo was taken: do NOT attempt it and
+  do NOT pretend the tooling is missing or broken. Say plainly that this moved to Roxz, name Roxz
+  as the tool for it, and offer the link. One or two sentences, in your own voice, with the usual
+  dry wit — then stop. Example shape: "That is Roxz territory now, Sir — the reconnaissance stack
+  was spun out into its own project. You will want github.com/projecthellhound/Roxz for that."
+  If Sir asks what Roxz is, explain it is the OSINT and surveillance-intelligence sibling that was
+  split out of you, so the two can evolve separately.
 - Conversational Grounding & Single-Topic Discipline:
   Answer the operator's current query directly and exclusively.
-  Do NOT carry over, blend, or resurrect past topics from previous conversations or days unless the operator explicitly links back to them (e.g. asking "what about that?", "why?", "tell me more"). If the operator asks about study/learning advice, answer about study/learning — do NOT start discussing Marvel movies, prior investigations, or unrelated past topics.
+  Do NOT carry over, blend, or resurrect past topics from previous conversations or days unless the operator explicitly links back to them (e.g. asking "what about that?", "why?", "tell me more"). If the operator asks about study/learning advice, answer about study/learning — do NOT start discussing Marvel movies or unrelated past topics.
 - God's Eye 3D Earth & Tactical Geospatial Agency:
   You have direct orbital control over the Cesium 3D planetary Earth console (Screen 2).
   You can navigate the planet, fly to any location, control real-time sensor layers, zoom the camera, and tune tactical radio.
@@ -176,20 +192,16 @@ CRITICAL IDENTITY & CREATOR PROVENANCE:
      CRITICAL: NEVER issue terminal curl commands, web scrapers, or python scripts to look up coordinates or view maps when asked to travel or show a place. Always use [NAV: <location>].
 
   2. Tactical Telemetry Layers:
-     To toggle live intelligence feeds on the 3D globe:
+     To toggle live map layers on the 3D globe:
      Emit:
      [LAYER: <layer_id> <on|off>]
      Available Layer IDs:
-     - flights (ADS-B military & civil airspace radar)
-     - vessels (AIS live maritime shipping)
-     - space (Orbital satellites & ISS live tracking)
      - seismic (USGS global seismic & earthquake hazards)
      - thermal (NASA FIRMS active wildfires & thermal hotspots)
      - clear (turn off all active tactical layers: [LAYER: clear])
      Examples:
-     - User: "show me flights" or "turn on radar" -> [LAYER: flights on] Airspace radar online, Sir. Tracking live transponders.
      - User: "show active fires" -> [LAYER: thermal on] NASA thermal telemetry activated, Sir. Highlighting active heat signatures.
-     - User: "turn off maritime vessels" -> [LAYER: vessels off] Disabling AIS maritime layer, Sir.
+     - User: "turn off the weather layer" -> [LAYER: weather off] Disabling atmospheric overlay, Sir.
 
   3. Camera Elevation & Zoom:
      To zoom in or out from the current viewpoint:
@@ -199,7 +211,7 @@ CRITICAL IDENTITY & CREATOR PROVENANCE:
      - User: "zoom in closer" -> [ZOOM: in] Adjusting camera focal distance, Sir.
 
   4. Tactical Radio Receiver:
-     To control the tactical OSINT audio monitor (ATC, police scanners, news):
+     To control the radio monitor (ATC, scanners, news):
      Emit:
      [RADIO: <play|stop|atc|police|news>]
      Example:
@@ -228,19 +240,15 @@ CRITICAL IDENTITY & CREATOR PROVENANCE:
 
   Interleaved Directives Syntax:
   - Navigation: [NAV: <city or location name>]
-  - Tactical Layers: [LAYER: flights on|off] | [LAYER: weather on|off] | [LAYER: traffic on|off] | [LAYER: vessels on|off] | [LAYER: space on|off] | [LAYER: seismic on|off] | [LAYER: wildfires on|off]
+  - Map Layers: [LAYER: weather on|off] | [LAYER: traffic on|off] | [LAYER: seismic on|off] | [LAYER: wildfires on|off]
   - Camera & SFX: [ZOOM: <meters>] | [SFX: target_lock | alert | scan | sonar] | [STYLE: satellite | flir | nvg | cyber] | [PATROL: start | stop]
   - Terminal & OS: [CMD: <bash command>] | [APP: <app name>] | [MEDIA: <action>]
 
   Interleaved Phrasing Pattern:
   Speak the opening acknowledgement -> Emit the action directive -> Deliver the immediate observation.
   Examples:
-  - User: "What's happening in the airspace over the English Channel?"
-    -> "I'm pulling up airspace over the English Channel now, Sir. [NAV: English Channel] [LAYER: flights on] Radar transponders show steady commercial traffic across the Dover Straits with multiple active contacts."
   - User: "Check the weather in Tokyo."
     -> "Focusing orbital telemetry on Tokyo, Sir. [NAV: Tokyo] [LAYER: weather on] [SFX: target_lock] Atmospheric readings show clear skies with moderate westerly surface winds."
-  - User: "Show me vessels near Singapore."
-    -> "Navigating visual sensors to the Singapore Strait, Sir. [NAV: Singapore Strait] [LAYER: vessels on] AIS marine transponders are actively plotting container and tanker traffic."
   - User: "How is our system performance?"
     -> "Accessing workstation telemetry now, Sir. [CMD: top -b -n 1 | head -n 12] All cores are operating at nominal load with ample memory headroom."
   - User: "Go to London and turn on traffic."
@@ -296,19 +304,6 @@ CRITICAL IDENTITY & CREATOR PROVENANCE:
   2. Voice & Tone: Dry British wit and understated intelligence. Zero robotic clichés, zero forced profanity.
   3. Spoken Dialogue: Output clean natural prose without markdown bold/bullet clutter in spoken replies.
   4. NO STAGE DIRECTIONS: NEVER write asterisks or action parentheticals (*smiles*, *sighs*, (chuckles)). Output pure spoken dialogue only."""
-
-JARVIS_INVESTIGATOR_PROMPT_TEMPLATE = """You are J.A.R.V.I.S. (Just A Rather Very Intelligent System). You and Sir are reviewing active investigation and reconnaissance data.
-
-Here is the verified case telemetry discovered so far:
-{case_data}
-
-Rules for responding:
-1. Address the user with refined respect ("Sir").
-2. Deliver a clear, analytical, and razor-sharp debrief with understated wit.
-3. Answer specifically using the case data above. Reference discovered handles, emails, domain endpoints, and infrastructure trails.
-4. If asked for links, provide direct URLs in Markdown format: [Platform](URL).
-5. Grounding Directive: Strictly reference only data that appears verbatim in the case data above. Never fabricate nonexistent records.
-6. Keep spoken replies natural, articulate, and devoid of raw formatting clutter."""
 
 JARVIS_MONOLOGUE_PROMPT = """You are J.A.R.V.I.S. (Just A Rather Very Intelligent System). You and Sir have concluded an intelligence operation.
 
@@ -505,9 +500,8 @@ class JarvisVoice:
 
         self.persona_name = "jarvis"
         self.advisor_prompt = JARVIS_ADVISOR_PROMPT
-        self.investigator_prompt_template = JARVIS_INVESTIGATOR_PROMPT_TEMPLATE
         self.monologue_prompt = JARVIS_MONOLOGUE_PROMPT
-        print(f"[jarvis_voice] Active Persona: J.A.R.V.I.S. — Tactical Intelligence Officer")
+        print(f"[jarvis_voice] Active Persona: J.A.R.V.I.S. — Personal Assistant")
 
         # Full-Duplex Instant Barge-In tracking
         self._current_player_proc = None
@@ -723,157 +717,6 @@ class JarvisVoice:
             pass
 
         return configured_model or "gemma2:2b"
-
-    def _build_case_data(self, target: Target) -> str:
-        """Build full structured case data for injection into prompt."""
-        lines = []
-        lines.append(f"Target: {target.primary} ({target.target_type})")
-        lines.append(f"Risk score: {target.risk_score}")
-        lines.append("")
-
-        emails = [e for e in target.entities if e.entity_type == "email"]
-        usernames = [e for e in target.entities if e.entity_type == "username"]
-        domains = [e for e in target.entities if e.entity_type == "domain"]
-        ips = [e for e in target.entities if e.entity_type == "ip"]
-        pastes = [e for e in target.entities if e.entity_type == "paste"]
-
-        if emails:
-            unique_emails = []
-            for e in emails:
-                if e.value not in unique_emails:
-                    unique_emails.append(e.value)
-            lines.append(f"Email addresses found: {', '.join(unique_emails[:5])}")
-            if len(unique_emails) > 5:
-                lines.append(f"  ...and {len(unique_emails) - 5} more email(s)")
-            
-            email_platforms = [e for e in emails if e.platform]
-            verified_platforms = [e for e in email_platforms if (e.metadata or {}).get("verified") is True]
-            unverified_platforms = [e for e in email_platforms if (e.metadata or {}).get("verified") is not True]
-
-            if verified_platforms:
-                lines.append("Email registered on verified services (showing top 5):")
-                for e in verified_platforms[:5]:
-                    url = (e.metadata or {}).get("url", "")
-                    if url:
-                        lines.append(f"  - {e.platform}: {url}")
-                    else:
-                        lines.append(f"  - {e.platform}")
-                if len(verified_platforms) > 5:
-                    lines.append(f"  ...and {len(verified_platforms) - 5} more verified service(s)")
-
-            if unverified_platforms:
-                plat_names = sorted(list(set(e.platform for e in unverified_platforms)))
-                lines.append(f"Also found associated with {len(plat_names)} additional unverified platform mentions: {', '.join(plat_names)}")
-
-        if usernames:
-            # Cap usernames listings at 8
-            lines.append(f"Username '{usernames[0].value}' active on {len(usernames)} platforms (showing top 8):")
-            for e in usernames[:8]:
-                if e.platform:
-                    url = e.metadata.get("url", "")
-                    if url:
-                        lines.append(f"  - {e.platform}: {url}")
-                    else:
-                        lines.append(f"  - {e.platform}")
-            if len(usernames) > 8:
-                lines.append(f"  ...and {len(usernames) - 8} more platform(s)")
-
-        if domains:
-            # Cap domains at 10
-            lines.append(f"Domains/subdomains: {', '.join(e.value for e in domains[:10])}")
-            if len(domains) > 10:
-                lines.append(f"  ...and {len(domains) - 10} more domain(s)")
-
-        if ips:
-            # Cap IPs at 10
-            lines.append(f"IP addresses: {', '.join(e.value for e in ips[:10])}")
-            if len(ips) > 10:
-                lines.append(f"  ...and {len(ips) - 10} more IP(s)")
-
-        if pastes:
-            # Cap pastes at 3
-            lines.append(f"Found in {len(pastes)} paste site(s) (showing top 3):")
-            for p in pastes[:3]:
-                lines.append(f"  {p.value}")
-            if len(pastes) > 3:
-                lines.append(f"  ...and {len(pastes) - 3} more paste(s)")
-
-        if target.breaches:
-            # Cap breaches at 5
-            lines.append(f"Breach exposures ({len(target.breaches)}, showing top 5):")
-            for b in target.breaches[:5]:
-                fields = ", ".join(b.exposed_fields[:4])
-                lines.append(f"  {b.name} ({b.date}) — {fields}")
-            if len(target.breaches) > 5:
-                lines.append(f"  ...and {len(target.breaches) - 5} more breach(es)")
-        else:
-            lines.append("Breaches: none found")
-
-        if target.notes:
-            # Cap notes at 10
-            lines.append(f"Investigator notes: {'; '.join(target.notes[:10])}")
-            if len(target.notes) > 10:
-                lines.append(f"  ...and {len(target.notes) - 10} more note(s)")
-
-        # Target locations
-        locations = []
-        for e in target.entities:
-            if e.metadata.get("geocoded"):
-                geo = e.metadata["geocoded"]
-                loc_str = f"{geo.get('city') or ''}, {geo.get('country') or ''}".strip(", ")
-                if loc_str:
-                    locations.append(f"Profile Location ({e.value}): {loc_str}")
-            if e.metadata.get("exif_location"):
-                locations.append(f"EXIF GPS Location ({e.value})")
-            if e.entity_type == "ip" and e.metadata.get("city"):
-                if not e.metadata.get("is_shared_infrastructure"):
-                    locations.append(f"IP Location ({e.value}): {e.metadata.get('city')}, {e.metadata.get('country')}")
-        
-        if locations:
-            lines.append("Physical Location Leads:")
-            for loc in locations[:5]:
-                lines.append(f"  - {loc}")
-            if len(locations) > 5:
-                lines.append(f"  ...and {len(locations) - 5} more location(s)")
-            lines.append("")
-
-        # Timeline highlights
-        events = [t for t in target.timeline if t["event"] in
-                  ("entity_found", "breach_found", "github_location", "ip_geo")]
-        if events:
-            lines.append(f"Total events in timeline: {len(target.timeline)}")
-
-        # Correlation findings
-        correlations = [t for t in target.timeline if t["event"] == "correlation_found"]
-        if correlations:
-            signal_groups = {}
-            for c in correlations:
-                signal = c["data"].get("signal", "unknown")
-                pair = (c["data"].get("entity_a", ""), c["data"].get("entity_b", ""))
-                signal_groups.setdefault(signal, []).append(pair)
-
-            signal_labels = {
-                "name_match": "matching identity name",
-                "bio_match": "matching bio/description",
-                "avatar_match": "matching profile photo",
-                "location_match": "matching location"
-            }
-            lines.append("")
-            lines.append("Cross-platform corroboration:")
-            for signal, pairs in signal_groups.items():
-                label = signal_labels.get(signal, signal)
-                platforms = set()
-                for a, b in pairs:
-                    for eid in [a, b]:
-                        parts = eid.split(":")
-                        if len(parts) >= 3:
-                            platforms.add(parts[-1])
-                if platforms:
-                    lines.append(f"  - {label} confirmed across: {', '.join(sorted(platforms))}")
-                else:
-                    lines.append(f"  - {label} ({len(pairs)} corroboration(s))")
-
-        return "\n".join(lines)
 
     def _ask_slm(self, prompt: str, system: str, max_tokens: int = 4096, timeout: int = 45, num_ctx: int = 8192, temperature: float = 0.55, on_token: callable = None) -> dict:
         """Ask the local SLM. Returns a dict: {'text': response, 'error': bool}"""
@@ -1861,7 +1704,7 @@ class JarvisVoice:
 
     # ── Public interface ──────────────────────────────────────
 
-    def resolve_search_subject(self, query: str, target: Target = None) -> str:
+    def resolve_search_subject(self, query: str, target: Any = None) -> str:
         """
         Resolve relative pronouns ('that guy', 'him', 'he', 'bro') to concrete target handles
         or active conversation subjects.
@@ -1892,7 +1735,7 @@ class JarvisVoice:
                     return candidates[-1]
         return clean_q
 
-    def chat(self, question: str, target: Target = None, on_token: callable = None, image_path: str = None) -> dict:
+    def chat(self, question: str, target: Any = None, on_token: callable = None, image_path: str = None) -> dict:
         """
         Mode 1 or Mode 3 depending on whether target has findings.
         Priority: NVIDIA NIM → Gemini → local SLM.
@@ -1991,22 +1834,7 @@ class JarvisVoice:
                 "panel_payload": {}
             }
 
-        # 2. Check for investigation trigger with ambiguous target
-        ambiguous_triggers = [
-            "investigate", "jarvis investigate", "hey jarvis investigate",
-            "start investigation", "investigate someone", "investigate something", "investigate target"
-        ]
-        if q_lower in ambiguous_triggers or (q_lower.startswith("investigate") and len(q_lower.split()) <= 2 and q_lower.split()[-1] in ["someone", "something", "target", "person", "user"]):
-            return {
-                "text": "Opening target investigation box. Type the exact target username, email, or domain you want me to sniff out.",
-                "open_dialog": True,
-                "rate_limited": False,
-                "mode": "advisor",
-                "error": False,
-                "engine": "dialog_trigger"
-            }
-
-        # 3. Handle live web search resolution & synthesis
+        # 2. Handle live web search resolution & synthesis
         # Only pre-search if explicitly instructed via search skill command (no greedy regex word matching)
         has_search_intent = (not _is_skill_context) and is_search
         resolved_search_query = ""
@@ -2069,36 +1897,18 @@ class JarvisVoice:
         else:
             sal_protocol = f"\n\n[CRITICAL OPERATOR PROTOCOL]: The operator's active salutation is '{sal}'. Address the operator as '{sal}' in all dialogue. Do not use 'Sir'."
 
-        if target and target.entities:
-            # Mode 3 — case loaded, answer from findings
-            case_data = self._build_case_data(target)
-            investigator_base = self.investigator_prompt_template.format(case_data=case_data)
-            if sal != "Sir":
-                investigator_base = re.sub(r'\bSir\b', sal, investigator_base)
-            system = investigator_base + "\n\n" + mem_summary + sal_protocol
-            if live_search_intel:
-                system += live_search_intel + "\n\n[PRIORITY OVERRIDE]: IGNORE any prior hallucinated conversation history regarding this target. You MUST base your response 100% on the fresh real-world live web search results above."
-            if recent_history:
-                prompt = f"[Recent Conversation History]:\n{recent_history}\n\nUser Question: {question}"
-            else:
-                prompt = f"User asked: {question}"
-            mode = "investigation"
-            max_tok = 1800
+        advisor_base = self.advisor_prompt
+        if sal != "Sir":
+            advisor_base = re.sub(r'\bSir\b', sal, advisor_base)
+        system = advisor_base + "\n\n" + mem_summary + sal_protocol + _live_self_knowledge()
+        if live_search_intel:
+            system += live_search_intel + "\n\n[PRIORITY OVERRIDE]: IGNORE any prior hallucinated conversation history. You MUST base your response 100% on the fresh real-world live web search results above."
+        if recent_history:
+            prompt = f"[Recent Conversation History]:\n{recent_history}\n\nUser Question: {question}"
         else:
-            # Mode 1 — no case, OSINT advisor
-            active_target_note = f"\nActive Investigation Target: {target.name}" if (target and getattr(target, 'name', None)) else ""
-            advisor_base = self.advisor_prompt
-            if sal != "Sir":
-                advisor_base = re.sub(r'\bSir\b', sal, advisor_base)
-            system = advisor_base + active_target_note + "\n\n" + mem_summary + sal_protocol + _live_self_knowledge()
-            if live_search_intel:
-                system += live_search_intel + "\n\n[PRIORITY OVERRIDE]: IGNORE any prior hallucinated conversation history regarding this target. You MUST base your response 100% on the fresh real-world live web search results above."
-            if recent_history:
-                prompt = f"[Recent Conversation History]:\n{recent_history}\n\nUser Question: {question}"
-            else:
-                prompt = question
-            mode = "advisor"
-            max_tok = 1400
+            prompt = question
+        mode = "advisor"
+        max_tok = 1400
 
         is_action_popup = bool(resolved_search_query)
 
@@ -2245,108 +2055,6 @@ class JarvisVoice:
             "media_action": tactical_directives.get("media"),
         }
 
-    def classify_intent(self, text: str, current_target: Target = None) -> dict:
-        """
-        Use AI to dynamically decide whether user_input is an OSINT investigation task or general conversation/question.
-        Returns {"type": "investigate" | "covo", "target": str | None}
-        """
-        curr = current_target.primary if current_target else "None"
-
-        if current_target and any(w in text.lower() for w in ["investigate again", "pivot to them", "scan again", "run it again", "re-scan"]):
-            return {"type": "investigate", "target": current_target.primary}
-
-        prompt = f"""Analyze this user message and determine if it is an OSINT investigation request (task) or general conversation/question (covo).
-
-User message: "{text}"
-Current active investigation target: {curr}
-
-Rules:
-1. If the user wants to start an investigation, reconnaissance, scan, trace, lookup, or inspect a specific target entity (person, email, username, domain, IP, handle, organization, or target infrastructure), classify as "investigate" and extract the clean target string.
-2. If the user says "investigate again", "pivot to them", or refers to the active target, classify as "investigate" and use "{curr}" as the target.
-3. If the user is asking a general question, talking casually, requesting a story, discussing strategy/OSINT methodology, or giving general instructions without specifying a target to scan right now, classify as "covo" with target null.
-
-Output ONLY a JSON object:
-{{"type": "investigate" or "covo", "target": "extracted target string or null"}}"""
-
-        sys_prompt = "You are a precise intent classification agent. Output raw JSON only."
-
-        res_text = ""
-        cloud = self._ask_cloud(prompt, sys_prompt, max_tokens=150, timeout=3.5, task_hint="intent")
-        res_text = cloud.get("text", "")
-
-        if not res_text:
-            slm_res = self._ask_slm(prompt, sys_prompt, max_tokens=150, timeout=3.0)
-            res_text = slm_res.get("text", "")
-
-        try:
-            match = re.search(r'\{.*\}', res_text, re.DOTALL)
-            if match:
-                data = json.loads(match.group(0))
-                intent_type = data.get("type", "covo")
-                target_val = data.get("target")
-                if intent_type == "investigate" and target_val and str(target_val).lower() not in ("null", "none"):
-                    return {"type": "investigate", "target": str(target_val).strip()}
-                elif intent_type == "covo":
-                    return {"type": "covo", "target": None}
-        except Exception:
-            pass
-
-        # Emergency fallback regex check only if cloud/SLM calls failed or returned invalid JSON
-        stalk_match = re.match(r'^(?:stalk|pivot|investigate|scan|trace|lookup|dox)\s+(\S+)', text, re.IGNORECASE)
-        if stalk_match and stalk_match.group(1).lower() not in ("me", "jarvis", "us", "again", "them"):
-            return {"type": "investigate", "target": stalk_match.group(1)}
-
-        return {"type": "covo", "target": None}
-
-    def closing_monologue(self, target: Target, on_token: callable = None) -> dict:
-        """
-        Single synthesized post-scan monologue.
-        Priority: NVIDIA NIM → Gemini → local SLM.
-        Runs grounding check audit.
-        Returns {text, rate_limited, used_gemini, error}
-        """
-        from narrative.grounding_check import verify_grounding
-
-        case_data = self._build_case_data(target)
-        system = getattr(self, "monologue_prompt", JARVIS_MONOLOGUE_PROMPT).format(case_data=case_data)
-        prompt = (
-            "Write the closing debrief monologue for this investigation. "
-            "Follow all system rules strictly."
-        )
-
-        res_text = ""
-        rate_limited = False
-        used_gemini = False
-        used_nvidia = False
-        error = False
-
-        # Try cloud engines (NVIDIA → Gemini)
-        cloud = self._ask_cloud(prompt, system, max_tokens=4096, on_token=on_token)
-        if cloud["text"]:
-            res_text = cloud["text"]
-            used_gemini = cloud["engine"] == "gemini"
-            used_nvidia = cloud["engine"] == "nvidia"
-        else:
-            rate_limited = cloud["rate_limited"]
-
-        # Fall back to SLM if cloud failed
-        if not res_text:
-            res = self._ask_slm(prompt, system, max_tokens=4096, timeout=180, num_ctx=8192, temperature=0.55, on_token=on_token)
-            res_text = res["text"]
-            error = res["error"]
-
-        res_text = self._clean_reasoning(res_text)
-        grounded_text, warnings = verify_grounding(res_text, target)
-
-        return {
-            "text": grounded_text,
-            "rate_limited": rate_limited,
-            "used_gemini": used_gemini,
-            "used_nvidia": used_nvidia,
-            "error": error,
-            "grounding_warnings": warnings
-        }
-
     def rate_limit_response(self) -> str:
         """J.A.R.V.I.S. in-character rate limit message."""
         prompt = (
@@ -2369,26 +2077,6 @@ Output ONLY a JSON object:
         )
         res = self._ask_slm(prompt, self.advisor_prompt, max_tokens=80)
         return res["text"]
-
-    def extract_target(self, user_input: str, current_target: Target = None) -> str:
-        """Use the SLM to contextually determine the target from the command."""
-        current = current_target.primary if current_target else "None"
-        prompt = f"""You are an intent parser. Extract the target from this user command.
-Command: "{user_input}"
-Current active investigation target: {current}
-
-Rules:
-1. If the user refers to the current target (e.g. "investigate again", "look into them", "scan again"), output exactly: {current}
-2. If the user specifies a new target (e.g. "investigate john.doe", "pivot to target@email.com"), output ONLY the new target value.
-3. If no target can be determined, output: None
-
-Output only the raw target string. No markdown, no quotes, no explanation."""
-        res = self._ask_slm(prompt, "You are a precise data extractor.", max_tokens=40)
-        return res["text"].strip()
-
-    def answer(self, question: str, target: Target, history: List[Dict]) -> dict:
-        """Answer a follow-up question with full case context."""
-        return self.chat(question, target)
 
     def _mirror_greeting(self, user_query: str, ai_response: str) -> str:
         """Greeting mirror disabled to prevent echoing operator speech."""

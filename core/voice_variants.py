@@ -1,5 +1,5 @@
 """
-Voice variant suggestion engine for J.A.R.V.I.S. Investigation Brief.
+Voice variant suggestion engine for J.A.R.V.I.S.
 
 Provides deterministic, pure-function suggestions for voice-transcribed identifiers
 (and typed inputs on demand) to resolve common voice STT ambiguities such as:

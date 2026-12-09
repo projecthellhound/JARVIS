@@ -23,22 +23,12 @@ groq_model: qwen/qwen3.8-27b
 anthropic_api_key: YOUR_ANTHROPIC_API_KEY_HERE
 anthropic_model: claude-3-5-sonnet-20241022
 
-# ── God's Eye Geointel & Satellites ─────────────────────────────
+# ── 3D Globe & Mapping ─────────────────────────────────────────
 # Optional: Cesium Ion token for 3D globe terrain and photorealistic photogrammetry (free tier at https://ion.cesium.com/tokens)
 cesium_ion_token: YOUR_CESIUM_ION_TOKEN_HERE
 
-# Optional: NASA FIRMS map key for thermal anomalies and satellite fire detection (free key at https://firms.modaps.eosdis.nasa.gov/api/map_key/)
+# Optional: NASA FIRMS map key for wildfire thermal anomaly detection (free key at https://firms.modaps.eosdis.nasa.gov/api/map_key/)
 nasa_firms_key: YOUR_NASA_FIRMS_MAP_KEY_HERE
-
-# ── OSINT & Open Data Feeds ────────────────────────────────────
-# Optional: AISStream WebSocket key for live global maritime vessel tracking (free at https://aisstream.io)
-aisstream_api_key: YOUR_AISSTREAM_API_KEY_HERE
-
-# Optional: YouTube Data API v3 key for geotagged field video reconnaissance (free tier at https://console.cloud.google.com)
-youtube_api_key: YOUR_YOUTUBE_API_KEY_HERE
-
-# Optional: GitHub personal access token for higher OSINT repository search rate limits (free at https://github.com/settings/tokens)
-github_token: YOUR_GITHUB_TOKEN_HERE
 
 # ── Voice Synthesis ───────────────────────────────────────────
 # Optional: Fish Audio API key for low-latency neural TTS streaming (free tier at https://fish.audio/app/developers)
@@ -56,23 +46,12 @@ hass_url: YOUR_HASS_URL_HERE
 hass_token: YOUR_HASS_TOKEN_HERE
 
 assets_dir: assets
-cases_dir: cases
 persona: jarvis
 jarvis_banner: jarvis-banner.png
-
-tools:
-  sherlock: true
-  maigret: true
-  whois: true
-  dns: true
-  crt_sh: true
-  nmap: false
 
 ui:
   mode: desktop
   theme: warm_cream
-  auto_open_cold_room: true
-  always_confirm_investigations: false # If true, explicit commands ("investigate X") open the Investigation Brief confirmation modal
 
 # ── Voice Activation & Continued-Conversation Pipeline ───────────
 audio_pipeline:

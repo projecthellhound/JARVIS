@@ -21,15 +21,10 @@ if any(arg in sys.argv[1:] for arg in ("doctor", "--doctor")):
     sys.exit(0)
 
 # Handle general help without importing GUI backends or starting threads
-if any(arg in sys.argv[1:] for arg in ("-h", "--help", "help")) and not (len(sys.argv) > 1 and sys.argv[1] in ("calibrate", "--calibrate")):
-    from core.calibration import print_jarvis_help
+if any(arg in sys.argv[1:] for arg in ("-h", "--help", "help")):
+    from core.help_text import print_jarvis_help
     print_jarvis_help()
     sys.exit(0)
-
-# Handle calibration command early without importing GUI backends or starting threads
-if len(sys.argv) > 1 and sys.argv[1] in ("calibrate", "--calibrate"):
-    from core.calibration import parse_and_run_calibration
-    sys.exit(parse_and_run_calibration(sys.argv[2:]))
 
 # Check for GUI backend bindings (GTK / Qt)
 def _needs_gui_fallback():
@@ -87,11 +82,6 @@ def boot_checks():
         print("  J.A.R.V.I.S. can still run using Cloud APIs (NVIDIA NIM / Gemini) or your configured local model.\n")
 
 
-def launch_cli(initial_target: str = None):
-    from tui.jarvis_cli import run
-    run(initial_target=initial_target)
-
-
 def launch_desktop(mode: str = "full"):
     try:
         import webview
@@ -100,12 +90,10 @@ def launch_desktop(mode: str = "full"):
     except ImportError as e:
         print(f"[jarvis] Desktop GUI unavailable: {e}")
         print("      To enable the GUI interface, install: pip install pywebview proxy_tools")
-        print("      Falling back to CLI...\n")
-        launch_cli()
+        sys.exit(1)
     except Exception as e:
         print(f"[jarvis] Desktop error: {e}")
-        print("      Falling back to CLI...\n")
-        launch_cli()
+        sys.exit(1)
 
 
 def main():
@@ -115,12 +103,8 @@ def main():
         run_doctor()
         return
 
-    if args and args[0] in ("calibrate", "--calibrate"):
-        from core.calibration import parse_and_run_calibration
-        sys.exit(parse_and_run_calibration(args[1:]))
-
     if any(arg in args for arg in ("-h", "--help", "help")):
-        from core.calibration import print_jarvis_help
+        from core.help_text import print_jarvis_help
         print_jarvis_help()
         return
 
@@ -128,15 +112,6 @@ def main():
 
     if "--hud" in args or "--mini" in args or "--pill" in args or "--voiceos" in args:
         launch_desktop(mode="hud")
-    elif "--cli" in args or "--tui" in args:
-        launch_cli()
-    elif args and args[0] in ("investigate", "stalk") and len(args) > 1:
-        launch_cli(initial_target=args[1])
-    elif args and args[0] == "resume" and len(args) > 1:
-        from tui.jarvis_cli import JarvisCLI
-        cli = JarvisCLI()
-        cli._resume(args[1])
-        cli._loop()
     else:
         launch_desktop()
 

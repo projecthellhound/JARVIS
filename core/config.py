@@ -74,21 +74,6 @@ CONFIG_KEY_SPECS: Dict[str, Dict[str, Any]] = {
         "aliases": [],
         "default": "05b36da8574341d0803391491850db20",
     },
-    "AISSTREAM_API_KEY": {
-        "yaml_keys": ["aisstream_api_key"],
-        "aliases": [],
-        "default": "",
-    },
-    "YOUTUBE_API_KEY": {
-        "yaml_keys": ["youtube_api_key"],
-        "aliases": [],
-        "default": "",
-    },
-    "GITHUB_TOKEN": {
-        "yaml_keys": ["github_token"],
-        "aliases": [],
-        "default": "",
-    },
     "HASS_URL": {
         "yaml_keys": ["hass_url"],
         "aliases": [],
@@ -99,35 +84,10 @@ CONFIG_KEY_SPECS: Dict[str, Dict[str, Any]] = {
         "aliases": [],
         "default": "",
     },
-    "RAPIDAPI_KEY": {
-        "yaml_keys": ["rapidapi_key"],
-        "aliases": [],
-        "default": "",
-    },
-    "OPENSKY_CLIENT_ID": {
-        "yaml_keys": ["opensky_client_id", "opensky_username"],
-        "aliases": ["OPENSKY_USERNAME"],
-        "default": "",
-    },
-    "OPENSKY_CLIENT_SECRET": {
-        "yaml_keys": ["opensky_client_secret", "opensky_password"],
-        "aliases": ["OPENSKY_PASSWORD"],
-        "default": "",
-    },
     "CARTO_API_KEY": {
         "yaml_keys": ["carto_api_key", "carto_key"],
         "aliases": ["CARTO_KEY"],
         "default": "",
-    },
-    "AUTO_OPEN_COLD_ROOM": {
-        "yaml_keys": ["auto_open_cold_room"],
-        "aliases": [],
-        "default": True,
-    },
-    "ALWAYS_CONFIRM_INVESTIGATIONS": {
-        "yaml_keys": ["always_confirm_investigations"],
-        "aliases": ["UI_ALWAYS_CONFIRM_INVESTIGATIONS"],
-        "default": False,
     },
     "ANTHROPIC_API_KEY": {
         "yaml_keys": ["anthropic_api_key", "claude_api_key"],

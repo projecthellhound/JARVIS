@@ -11,46 +11,6 @@ from core.structured_hud_engine import StructuredHUDEngine
 SKILLS_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "skills")
 
 
-def _format_flight_alt(alt: Any) -> str:
-    """Safely format flight altitude without throwing ValueError when alt is 'ground' or string."""
-    if alt is None or alt == "":
-        return "N/A"
-    s_alt = str(alt).strip()
-    if s_alt.lower() == "ground":
-        return "Ground"
-    try:
-        val = int(float(s_alt))
-        return f"{val:,} ft"
-    except (ValueError, TypeError):
-        return f"{s_alt} ft"
-
-
-def _format_flight_speed(gs: Any) -> str:
-    """Safely format ground speed in knots."""
-    if gs is None or gs == "":
-        return "0 kts"
-    try:
-        val = float(gs)
-        if val.is_integer():
-            return f"{int(val)} kts"
-        return f"{val:.1f} kts"
-    except (ValueError, TypeError):
-        return f"{gs} kts"
-
-
-def _format_flight_track(track: Any) -> str:
-    """Safely format flight bearing/track in degrees."""
-    if track is None or track == "":
-        return "0°"
-    try:
-        val = float(track)
-        if val.is_integer():
-            return f"{int(val)}°"
-        return f"{val:.1f}°"
-    except (ValueError, TypeError):
-        return f"{track}°"
-
-
 class SystemSkillEngine:
     def __init__(self):
         self.memory = JarvisMemory()
@@ -388,36 +348,6 @@ class SystemSkillEngine:
                         task_mgr.complete_task(task.task_id, summary=msg)
                         return True, msg, False, "", {}
 
-                elif task.type == TaskType.FLIGHT_INTEL.value:
-                    task_mgr.update_progress(task.task_id, 30, "Scanning ADS-B and military transponder feeds...")
-                    from modules.flight_intel import FlightIntelEngine
-                    fe = FlightIntelEngine()
-                    flights = fe.get_military_aircraft(limit=8)
-                    task_mgr.update_progress(task.task_id, 80, f"Identified {len(flights)} active military airframes.")
-                    debrief_msg = fe.format_tactical_debrief(flights)
-                    raw_results = []
-                    for f in flights:
-                        flight_label = f.get('flight') or f.get('hex') or 'Unknown'
-                        desc = f.get('desc') or f.get('t') or 'Military Airframe'
-                        alt_str = _format_flight_alt(f.get('alt_baro', 0))
-                        speed_str = _format_flight_speed(f.get('gs', 0))
-                        track_str = _format_flight_track(f.get('track', 0))
-                        squawk_str = f.get('squawk') or 'N/A'
-                        snip = f"Alt: {alt_str} | Speed: {speed_str} | Track: {track_str} | Squawk: {squawk_str}"
-                        url = f"https://globe.adsb.lol/?icao={f.get('hex', '')}"
-                        f_item = {"title": f"{flight_label} - {desc}", "snippet": snip, "url": url, "extra": f}
-                        raw_results.append(f_item)
-                        task_mgr.add_finding(task.task_id, TaskFinding(
-                            title=f_item["title"],
-                            url=url,
-                            snippet=snip,
-                            source="adsb.lol",
-                            extra=f
-                        ))
-                    task_mgr.complete_task(task.task_id, summary=f"{len(flights)} military radar signatures locked.")
-                    payload = self.hud_engine.build_structured_payload("Military Radar", "RADAR", raw_results, debrief_msg)
-                    return True, debrief_msg, False, "", payload
-
                 elif task.type == TaskType.WEATHER_INTEL.value:
                     loc = task.data.get("location", "")
                     task_mgr.update_progress(task.task_id, 30, f"Pulling atmospheric telemetry for '{loc or 'Local'}'...")
@@ -491,49 +421,6 @@ class SystemSkillEngine:
                     return True, debrief_msg, False, "", payload
 
 
-                elif task.type == TaskType.SATELLITE_TRACK.value:
-                    sat_query = task.data.get("query", "ISS")
-                    sal = self.memory.get_salutation()
-                    from modules.osiris_intel import get_osiris_client
-                    sats = get_osiris_client().get_satellites(query=sat_query, limit=5)
-                    if sats:
-                        target_sat = sats[0]
-                        s_name = target_sat.get("name", sat_query.upper())
-                        s_lat = target_sat.get("lat", 0.0)
-                        s_lon = target_sat.get("lng", 0.0)
-                        s_alt = target_sat.get("alt", 420)
-                        debrief_msg = f"Orbital telemetry acquired for {s_name}. Current position is {s_lat:.2f} degrees latitude, {s_lon:.2f} degrees longitude, altitude {s_alt} kilometers, {sal}."
-                        task_mgr.complete_task(task.task_id, summary=f"Tracking {s_name}: Alt {s_alt}km")
-                        payload = {"action_type": "SATELLITE", "satellite": target_sat, "lat": s_lat, "lon": s_lon, "name": s_name}
-                    else:
-                        debrief_msg = f"Unable to acquire telemetry for satellite '{sat_query}' on orbital tracking arrays, {sal}."
-                        task_mgr.complete_task(task.task_id, summary="Satellite not found")
-                        payload = {"action_type": "SATELLITE", "query": sat_query}
-                    try:
-                        from frontend.hud_panel import HUDPanelManager
-                        HUDPanelManager().show_action_hud(title=f"Orbital Tracking // {sat_query.upper()}", action_type="SATELLITE", details=debrief_msg)
-                    except Exception:
-                        pass
-                    return True, debrief_msg, False, "", payload
-
-                elif task.type == TaskType.CONFLICT_INTEL.value:
-                    sal = self.memory.get_salutation()
-                    from modules.osiris_intel import get_osiris_client
-                    conflicts = get_osiris_client().get_conflicts()
-                    n_warzones = conflicts.get("activeWarzones", 0)
-                    n_total = conflicts.get("totalZones", 0)
-                    zones = conflicts.get("zones", [])
-                    top_names = [z.get("label", "Zone") for z in zones[:3]]
-                    top_str = ", ".join(top_names) if top_names else "major geopolitical theatres"
-                    debrief_msg = f"Monitoring {n_warzones} active warzones out of {n_total} tracked conflict zones globally, {sal}. Primary active sectors include {top_str}."
-                    task_mgr.complete_task(task.task_id, summary=f"Conflicts: {n_warzones} active warzones")
-                    try:
-                        from frontend.hud_panel import HUDPanelManager
-                        HUDPanelManager().show_action_hud(title="Global Conflict & Frontline Intelligence", action_type="CONFLICT", details=debrief_msg)
-                    except Exception:
-                        pass
-                    return True, debrief_msg, False, "", {"action_type": "CONFLICT", "data": conflicts}
-
                 elif task.type == TaskType.DIRECTIONS.value:
                     query_text = task.data.get("query", "")
                     sal = self.memory.get_salutation()
@@ -546,8 +433,8 @@ class SystemSkillEngine:
                     c_to = resolve_geospatial_coordinates(to_loc)
 
                     if c_from and c_to:
-                        from modules.osiris_intel import get_osiris_client
-                        route = get_osiris_client().get_turn_by_turn_route(c_from[0], c_from[1], c_to[0], c_to[1])
+                        from modules.maps_nav import MapsNavigationEngine
+                        route = MapsNavigationEngine().get_route_directions(to_loc, origin=from_loc)
                         debrief_msg = f"Turn-by-turn road route computed from {from_loc.title()} to {to_loc.title()}, {sal}. Projecting navigation corridor on the 3D grid."
                         payload = {"action_type": "DIRECTIONS", "from": from_loc, "to": to_loc, "route": route, "from_coords": c_from, "to_coords": c_to}
                     else:
@@ -556,43 +443,13 @@ class SystemSkillEngine:
                     task_mgr.complete_task(task.task_id, summary=f"Route: {from_loc} -> {to_loc}")
                     return True, debrief_msg, False, "", payload
 
-                elif task.type == TaskType.CYBER_RECON.value:
-                    target = task.data.get("target", "target")
-                    sal = self.memory.get_salutation()
-                    from modules.osiris_intel import get_osiris_client
-                    recon_data = get_osiris_client().get_cyber_recon(target)
-                    debrief_msg = f"Cyber reconnaissance sweep complete for {target}, {sal}. Network indicators and threat intelligence cataloged."
-                    task_mgr.complete_task(task.task_id, summary=f"Cyber RECON: {target}")
-                    try:
-                        from frontend.hud_panel import HUDPanelManager
-                        HUDPanelManager().show_action_hud(title=f"Cyber Intelligence // {target}", action_type="RECON", details=debrief_msg)
-                    except Exception:
-                        pass
-                    return True, debrief_msg, False, "", {"action_type": "CYBER_RECON", "target": target, "data": recon_data}
-
-                elif task.type in (TaskType.OSINT_INVESTIGATE.value, TaskType.INVESTIGATION.value):
-                    target_str = task.data.get("target", "target")
-                    sal = self.memory.get_salutation()
-                    from core.investigation_gate import request_investigation
-                    gate_res = request_investigation(target_str, source="skill", via="system_skills")
-                    debrief_msg = f"Investigation directive for '{target_str}' routed to central gate, {sal}."
-                    task_mgr.complete_task(task.task_id, summary=debrief_msg)
-                    payload = {
-                        "action_type": "OSINT_INVESTIGATE",
-                        "target": target_str,
-                        "summary": debrief_msg,
-                        "gate_result": gate_res,
-                        "handled": True,
-                    }
-                    return True, debrief_msg, False, "", payload
-
                 elif task.type == TaskType.LIVE_NEWS.value:
                     sal = self.memory.get_salutation()
-                    from modules.osiris_intel import get_osiris_client
-                    news_feeds = get_osiris_client().get_live_news()
+                    from modules.cyber_news_service import get_latest_cyber_news
+                    news_feeds = get_latest_cyber_news()
                     feed_count = len(news_feeds)
-                    debrief_msg = f"Connecting to 24/7 global SIGINT broadcast streams, {sal}. {feed_count} international channels active."
-                    task_mgr.complete_task(task.task_id, summary=f"SIGINT Broadcasts: {feed_count} channels")
+                    debrief_msg = f"Pulling the latest news headlines, {sal}. {feed_count} stories retrieved."
+                    task_mgr.complete_task(task.task_id, summary=f"News headlines: {feed_count} stories")
                     return True, debrief_msg, False, "", {"action_type": "LIVE_NEWS", "feeds": news_feeds}
 
                 elif task.type == TaskType.SITUATIONAL_BRIEFING.value:
@@ -1169,29 +1026,6 @@ class SystemSkillEngine:
                 except Exception:
                     pass
                 return True, msg, False, "", payload
-
-        # 11. Military Radar & Flight Telemetry
-        if any(kw in text_lower for kw in ["military flight", "military aircraft", "flight radar", "airspace", "tracking flight", "flight trace", "radar sweep", "military radar", "track aircraft"]):
-            from modules.flight_intel import FlightIntelEngine
-            fe = FlightIntelEngine()
-            flights = fe.get_military_aircraft(limit=8)
-            msg = fe.format_tactical_debrief(flights)
-            raw = []
-            for f in flights:
-                flight_label = f.get('flight') or f.get('hex') or 'Unknown'
-                desc = f.get('desc') or f.get('t') or 'Military Airframe'
-                alt_str = _format_flight_alt(f.get('alt_baro', 0))
-                speed_str = _format_flight_speed(f.get('gs', 0))
-                track_str = _format_flight_track(f.get('track', 0))
-                snip = f"Alt: {alt_str} | Speed: {speed_str} | Track: {track_str}"
-                raw.append({"title": f"{flight_label} - {desc}", "snippet": snip, "url": f"https://globe.adsb.lol/?icao={f.get('hex', '')}", "extra": f})
-            payload = self.hud_engine.build_structured_payload("Military Radar", "RADAR", raw, msg)
-            try:
-                from frontend.hud_panel import HUDPanelManager
-                HUDPanelManager().show_action_hud(title="Airspace Radar: Military Telemetry", action_type="RADAR", details=msg)
-            except Exception:
-                pass
-            return True, msg, False, "", payload
 
         # 12. Live Weather Telemetry
         if any(kw in text_lower for kw in ["weather", "temperature", "forecast", "how's the weather", "current weather"]):
