@@ -55,7 +55,7 @@ FALLBACK_ADVISORIES = [
 def fetch_rss_feed(url: str, source_label: str, limit: int = 4) -> List[Dict[str, Any]]:
     items = []
     headers = {
-        "User-Agent": "JARVIS-OSINT-CyberNews/2.0 (Defense Intel Client)"
+        "User-Agent": "JARVIS-CyberNews/2.0"
     }
     req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=4.0) as resp:

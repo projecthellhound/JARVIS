@@ -21,7 +21,7 @@ from core.task_manager import get_task_manager, TaskManager
 from core.task import Task, TaskType, TaskFinding
 
 
-# This engine is the TACTICAL / OSINT namespace (globe, flights, satellites, maritime,
+# This engine is the GEOSPATIAL namespace (globe, navigation, traffic, weather,
 # conflicts, recon, ground intel, weather, briefing...). General-purpose capabilities
 # that overlapped the agents' catalogue were folded into it -- two plausible tools for
 # one job is how a planner picks wrong:
@@ -93,7 +93,7 @@ class JarvisCognitiveLoop:
 
     def tool_tactical_layer(self, layer: str, state: bool = True) -> Dict[str, Any]:
         """Toggles God's Eye tactical HUD overlay layers (traffic, flights, weather, space, etc.)."""
-        valid_layers = {"traffic", "flights", "satellites", "seismic", "wildfires", "weather", "space", "radio"}
+        valid_layers = {"traffic", "seismic", "wildfires", "weather", "radio"}
         clean_layer = layer.lower().strip()
         if clean_layer not in valid_layers:
             alias_map = {
@@ -170,56 +170,6 @@ class JarvisCognitiveLoop:
             self.tool_tactical_layer("traffic", True)
         return {"success": bool(traffic and "lat" in traffic), "traffic": traffic}
 
-    def tool_flight_radar(self, query: str = "", military_only: bool = True) -> Dict[str, Any]:
-        """Queries live ADS-B radar transponders and military airframes."""
-        from modules.flight_intel import FlightIntelEngine
-        fe = FlightIntelEngine()
-        flights = fe.get_military_aircraft(limit=8)
-        self.tool_tactical_layer("flights", True)
-        self.bus.emit("glide_to_telemetry", {})
-        debrief = fe.format_tactical_debrief(flights)
-        return {"success": True, "count": len(flights), "flights": flights[:5], "debrief": debrief}
-
-    def tool_flight_search(self, query: str = "") -> Dict[str, Any]:
-        """Search active flights by callsign, flight number, airline, registration, or ICAO24 hex."""
-        from modules.flight_intel import search_flights
-        flights = search_flights(query, limit=10)
-        self.tool_tactical_layer("flights", True)
-        if flights:
-            top = flights[0]
-            lat = top.get("lat")
-            lon = top.get("lon")
-            if lat and lon:
-                self.bus.emit("glide_to_location", {
-                    "lat": lat,
-                    "lon": lon,
-                    "altitude": max(15000, float(top.get("altitude") or 30000) * 0.3048 * 2.5),
-                    "label": top.get("callsign", "AIRCRAFT")
-                })
-            self.bus.emit("inspect_flight", top)
-            route_str = f" en route {top.get('route_summary')}" if top.get("route_summary") else ""
-            alt_str = f" at {top.get('altitude')} ft" if top.get("altitude") else ""
-            summary = f"Located {top.get('callsign')} ({top.get('airline') or top.get('type')}){route_str}{alt_str}."
-            return {"success": True, "count": len(flights), "flights": flights, "summary": summary, "debrief": summary}
-        summary = f"No active airborne contacts found matching '{query}', Sir."
-        return {"success": False, "count": 0, "flights": [], "summary": summary, "debrief": summary}
-
-    def tool_flight_history(self, query: str = "") -> Dict[str, Any]:
-        """Lookup recent flight history via OpenSky Network."""
-        from modules.flight_intel import get_flight_history, search_flights
-        hex_code = (query or "").strip().lower()
-        if len(hex_code) != 6 or not all(c in '0123456789abcdef' for c in hex_code):
-            found = search_flights(query, limit=1)
-            if found and found[0].get("hex"):
-                hex_code = found[0]["hex"]
-        hist = get_flight_history(hex_code)
-        if hist.get("available") and hist.get("flights"):
-            flight_lines = [f"{f.get('callsign')} ({f.get('departure')} -> {f.get('arrival')})" for f in hist["flights"][:4]]
-            summary = f"Recent flights for {query.upper()}: " + ", ".join(flight_lines)
-        else:
-            summary = f"Recent flight history for {query.upper()} is currently unavailable, Sir."
-        return {"success": True, "history": hist, "summary": summary, "debrief": summary}
-
     def tool_weather_query(self, location_name: str) -> Dict[str, Any]:
         """Pulls live atmospheric telemetry and weather radar."""
         from modules.weather_intel import WeatherIntelEngine
@@ -257,42 +207,12 @@ class JarvisCognitiveLoop:
         sc = SystemController()
         return sc.set_volume(percent)
 
-    def tool_osiris_satellites(self, query: str = "ISS") -> Dict[str, Any]:
-        """Queries OSIRIS for real-time satellite tracking and orbital coordinates."""
-        from modules.osiris_intel import get_osiris_client
-        sats = get_osiris_client().get_satellites(query=query, limit=5)
-        if sats:
-            first = sats[0]
-            self.bus.emit("glide_to_location", {
-                "lat": first.get("lat", 0.0),
-                "lon": first.get("lng", 0.0),
-                "label": f"SATELLITE // {first.get('name', query.upper())}"
-            })
-            return {"success": True, "name": first.get("name"), "lat": first.get("lat"), "lng": first.get("lng"), "alt": first.get("alt")}
-        return {"success": False, "query": query}
-
-    def tool_osiris_conflicts(self) -> Dict[str, Any]:
-        """Queries OSIRIS for active global conflict zones and warzone telemetry."""
-        from modules.osiris_intel import get_osiris_client
-        conflicts = get_osiris_client().get_conflicts()
-        return {"success": True, "activeWarzones": conflicts.get("activeWarzones", 0), "totalZones": conflicts.get("totalZones", 0), "zones": conflicts.get("zones", [])}
-
-    def tool_osiris_cyber_recon(self, target: str) -> Dict[str, Any]:
-        """Executes OSINT cyber intelligence sweep via OSIRIS RECON toolkit."""
-        from modules.osiris_intel import get_osiris_client
-        recon = get_osiris_client().get_cyber_recon(target)
-        return {"success": True, "target": target, "data": recon}
-
-    def tool_osiris_directions(self, from_loc: str, to_loc: str) -> Dict[str, Any]:
-        """Queries OSIRIS Valhalla/OSRM turn-by-turn road routing engine."""
-        from frontend.desktop import resolve_geospatial_coordinates
-        from modules.osiris_intel import get_osiris_client
-        c1 = resolve_geospatial_coordinates(from_loc)
-        c2 = resolve_geospatial_coordinates(to_loc)
-        if c1 and c2:
-            route = get_osiris_client().get_turn_by_turn_route(c1[0], c1[1], c2[0], c2[1])
-            return {"success": True, "from": from_loc, "to": to_loc, "route": route}
-        return {"success": False, "from": from_loc, "to": to_loc}
+    def tool_directions(self, from_loc: str, to_loc: str) -> Dict[str, Any]:
+        """Turn-by-turn road routing via the maps navigation engine."""
+        from modules.maps_nav import MapsNavigationEngine
+        route = MapsNavigationEngine().get_route_directions(to_loc, origin=from_loc or None)
+        return {"success": bool(route and not route.get("error")),
+                "from": from_loc, "to": to_loc, "route": route}
 
     def tool_live_news(self) -> Dict[str, Any]:
         """Accesses global SIGINT live news broadcasts."""
@@ -384,7 +304,7 @@ class JarvisCognitiveLoop:
 
         # Tactical layer commands
         layer_verbs = r'\b(?:show|turn\s+on|enable|track|display|hide|turn\s+off|disable|open|toggle|check|scan|monitor|pull|get|assess)\b'
-        layer_nouns = r'\b(?:airspace|radar|flights?|aircraft|planes?|satellites?|iss|orbital|vessels?|maritime|ships?|boats?|naval|cctv|cameras?|perimeters?|defense\s+zone|warzone|conflicts?|ground\s+(?:intel|media|footage))\b'
+        layer_nouns = r'\b(?:perimeters?|sectors?|zones?)\b'
         if re.search(layer_verbs, t) and re.search(layer_nouns, t):
             return False
 
@@ -460,20 +380,6 @@ Available Tools:
   Parameters: {{"action": "traffic", "location": "<city name or null>"}}
 - "weather": Pull regional atmospheric radar, precipitation, temperature, and forecasts.
   Parameters: {{"action": "weather", "location": "<city name or null>"}}
-- "flights": Scan global military and civilian ADS-B airspace radar transponders.
-  Parameters: {{"action": "flights", "query": "<optional query/region>"}}
-- "flight_search": Search active flights by callsign (BAW117), flight number (BA117), airline name (British Airways), registration, or ICAO24 hex.
-  Parameters: {{"action": "flight_search", "query": "<flight, airline, reg, or hex>"}}
-- "flight_history": Retrieve past flight history for an aircraft by registration or ICAO24 hex.
-  Parameters: {{"action": "flight_history", "query": "<registration or hex>"}}
-- "satellites": Orbital telemetry, satellite transit, ISS tracking.
-  Parameters: {{"action": "satellites", "query": "<satellite name or ISS>"}}
-- "conflicts": Global active warzones, frontlines, and theatre conflict telemetry.
-  Parameters: {{"action": "conflicts"}}
-- "cyber_recon": OSINT cyber reconnaissance, WHOIS, DNS, IP/domain scan.
-  Parameters: {{"action": "cyber_recon", "target": "<domain, ip, or host>"}}
-- "osint_investigate": Deep OSINT target investigation across social platforms (Sherlock, Maigret), username existence, public profile verification, or email/domain/IP breach and exposure checks.
-  Parameters: {{"action": "osint_investigate", "target": "<clean username, email, domain, or IP>", "target_type": "<optional: username|email|domain|ip>"}}
 - "git_intel": Inspect git repository branches, uncommitted changes, and working state.
   Parameters: {{"action": "git_intel"}}
 - "briefing": Executive situational briefing aggregating weather, news, system telemetry.
@@ -482,22 +388,16 @@ Available Tools:
   Parameters: {{"action": "directions", "from": "<origin>", "to": "<destination>"}}
 - "live_news": Access 24/7 global SIGINT live news broadcasts.
   Parameters: {{"action": "live_news"}}
-- "annotate": Mark/illuminate tactical sector perimeter or defense zone on 3D globe.
-  Parameters: {{"action": "annotate", "location": "<loc>", "sector_name": "<name>", "radius_km": <float>, "classification": "<NO-FLY ZONE|SURVEILLANCE ZONE|DEFENSE ZONE>"}}
-- "ground_intel": Query georeferenced open-source photos, citizen dispatches, YouTube clips, and drone footage at a specific city or sector.
-  Parameters: {{"action": "ground_intel", "location": "<city name>"}}
-- "vessels": Scan live maritime AIS vessel traffic, naval warships, tankers, and cargo ships in a port, strait, or sea.
-  Parameters: {{"action": "vessels", "location": "<sea/port/region>", "query": "<optional ship name or type>"}}
+- "annotate": Mark/illuminate a sector perimeter on the 3D globe.
+  Parameters: {{"action": "annotate", "location": "<loc>", "sector_name": "<name>", "radius_km": <float>, "classification": "<ZONE LABEL>"}}
 
 Rules:
 1. When a specific city/location is referenced for traffic or weather, prepend a "nav" action for that location first if the globe camera should focus there.
 2. If weather or traffic is requested but NO location was provided at all in the prompt, set location to null.
 3. For compound directives (e.g. "Navigate to Mumbai and see how traffic is flowing"), return all required actions in execution order: nav, traffic.
 4. If the directive is general conversation, a question answerable without tools, or does not need these tools, return [].
-5. Distinguish OSINT vs Cyber Recon:
-   - Use "osint_investigate" when the user wants to find accounts, profiles, or usernames online, check if a username exists, check an email or account for breaches/leaks/exposure, or asks "who is <x> online".
-   - Use "cyber_recon" for technical infrastructure reconnaissance (DNS records, WHOIS registration, IP network blocks, Shodan open ports).
-6. This engine is the TACTICAL namespace only. Email, calendar, the operator's own files, this computer's processes/disk/memory/clipboard/screen, general web searches and what JARVIS remembers are handled by the assistant agents: return [] for those.
+5. This engine is the GEOSPATIAL namespace only. Email, calendar, the operator's own files, this computer's processes/disk/memory/clipboard/screen, general web searches and what JARVIS remembers are handled by the assistant agents: return [] for those.
+6. OSINT, reconnaissance and surveillance are NOT available — identity/username/email/domain/IP recon, breach checks, vessel or aircraft tracking, satellite catalogues and image geolocation moved to a separate project (Roxz). Return [] for any such request; the conversational layer explains the referral.
 7. Output ONLY a valid raw JSON array of objects. No markdown formatting, no explanations."""
 
         sys_prompt = "You are a precise tactical tool-selection agent. Output a raw JSON array of objects only."
@@ -552,20 +452,6 @@ Rules:
                                     item["progress_phrase"] = f"Cross-referencing live street traffic and GIS flow vectors for {loc.title()}, {sal}..."
                                 elif action == "weather":
                                     item["progress_phrase"] = f"Pulling regional atmospheric radar and precipitation telemetry for {loc.title()}, {sal}..."
-                                elif action == "flights":
-                                    item["progress_phrase"] = f"Scanning global ADS-B military and civilian airspace transponders, {sal}..."
-                                elif action == "flight_search":
-                                    item["progress_phrase"] = f"Scanning active radar and positioning telemetry for flight {item.get('query', '')}, {sal}..."
-                                elif action == "flight_history":
-                                    item["progress_phrase"] = f"Retrieving historical flight legs for {item.get('query', '')} via OpenSky Network, {sal}..."
-                                elif action == "satellites":
-                                    item["progress_phrase"] = f"Acquiring real-time orbital telemetry for {str(item.get('query', 'ISS')).upper()}, {sal}..."
-                                elif action == "conflicts":
-                                    item["progress_phrase"] = f"Synthesizing active warzone telemetry and frontline geometry, {sal}..."
-                                elif action == "cyber_recon":
-                                    item["progress_phrase"] = f"Initiating OSINT cyber intelligence sweep on {item.get('target', 'target')}, {sal}..."
-                                elif action == "osint_investigate":
-                                    item["progress_phrase"] = f"Deploying autonomous OSINT swarm and account verification for {item.get('target', 'target')}, {sal}..."
                                 elif action == "search":
                                     item["progress_phrase"] = f"Scanning real-time web intelligence for '{item.get('query', text_strip)}'..."
                                 elif action == "diagnostics":
@@ -585,13 +471,9 @@ Rules:
                                 elif action == "annotate":
                                     item["progress_phrase"] = f"Illuminating tactical perimeter and annotating sector boundary on World Telemetry, {sal}..."
                                 elif action == "directions":
-                                    item["progress_phrase"] = f"Computing Valhalla turn-by-turn road route between {item.get('from', 'Origin')} and {item.get('to', 'Destination')}..."
+                                    item["progress_phrase"] = f"Computing turn-by-turn road route between {item.get('from', 'Origin')} and {item.get('to', 'Destination')}..."
                                 elif action == "live_news":
                                     item["progress_phrase"] = f"Accessing 24/7 global SIGINT broadcast network, {sal}..."
-                                elif action == "ground_intel":
-                                    item["progress_phrase"] = f"Extracting georeferenced open-source media and video footage for {item.get('location', 'the target area')}, {sal}..."
-                                elif action == "vessels":
-                                    item["progress_phrase"] = f"Scanning maritime AIS transponders and naval vessel corridors, {sal}..."
                                 else:
                                     item["progress_phrase"] = f"Executing operational action: {action}, {sal}..."
 
@@ -630,72 +512,6 @@ Rules:
                 "progress_phrase": f"Computing precision turn-by-turn road route and maneuvers, {sal}..."
             }]
 
-        # Check conversational and explicit OSINT target investigation directives
-        m_osint = (
-            re.search(r'^(?:(?:hey\s+)?jarvis,?\s*)?(?:find|get|list|show)\s+(?:accounts|profiles)\s+(?:for|of)\s+(?:username\s+|user\s+|target\s+)?(.+?)(?:\s*\?)?$', text_lower)
-            or re.search(r'^(?:(?:hey\s+)?jarvis,?\s*)?search\s+(?:for\s+)?username\s+(.+?)(?:\s*\?)?$', text_lower)
-            or re.search(r'^(?:(?:hey\s+)?jarvis,?\s*)?check\s+(?:if\s+)?(.+?)\s+exists(?:\s+online)?(?:\s*\?)?$', text_lower)
-            or re.search(r'^(?:(?:hey\s+)?jarvis,?\s*)?(?:who\s+is|look\s+up)\s+(.+?)\s+online(?:\s*\?)?$', text_lower)
-            or re.search(r'^(?:(?:hey\s+)?jarvis,?\s*)?(?:has\s+)?(.+?)\s+been\s+(?:breached|pwned|leaked)(?:\s*\?)?$', text_lower)
-            or re.search(r'^(?:(?:hey\s+)?jarvis,?\s*)?(?:has\s+(?:this\s+)?email\s+been\s+(?:breached|pwned|leaked)\s*[:\-]?\s*)(.+?)(?:\s*\?)?$', text_lower)
-            or re.search(r'^(?:(?:hey\s+)?jarvis,?\s*)?(?:email\s+breach(?:\s+check)?|check\s+email\s+breach)\s+(.+?)(?:\s*\?)?$', text_lower)
-            or re.search(r'^(?:(?:hey\s+)?jarvis,?\s*)?(?:investigate|stalk|deep_scan|recon|dox)\s+([^\s\?]+)', text_lower)
-        )
-        if m_osint:
-            cand = m_osint.group(1).strip().strip("'\"<>:;,?")
-            if cand and cand.lower() not in ("jarvis", "me", "you", "us", "him", "her", "them", "someone", "something"):
-                return [{
-                    "action": "osint_investigate",
-                    "target": cand,
-                    "progress_phrase": f"Deploying autonomous OSINT swarm and account verification for {cand}, {sal}..."
-                }]
-
-        # Check explicit OSINT cyber reconnaissance directives
-        has_cyber = any(kw in text_lower for kw in [
-            "cyber recon", "osint scan", "scan domain", "recon domain",
-            "whois lookup", "dns lookup", "shodan scan", "ssl certs",
-            "ip reputation", "cve scan", "sanctions check", "recon target"
-        ]) or bool(re.search(r'\b(?:whois|dns|shodan|cve|certs)\s+(?:lookup|scan|recon)\b', text_lower))
-        if has_cyber:
-            m_tgt = re.search(r'(?:recon|scan|lookup|check)\s+(?:target\s+|domain\s+|ip\s+)?([a-zA-Z0-9\.\-_]+)', text_lower)
-            tgt = m_tgt.group(1).strip() if m_tgt else "target"
-            return [{
-                "action": "cyber_recon",
-                "target": tgt,
-                "progress_phrase": f"Initiating OSINT cyber intelligence sweep on {tgt}, {sal}..."
-            }]
-
-        # Check explicit Flight OSINT commands: "where is BAW117", "show British Airways flights", "last flights of G-XXXX"
-        m_where_is = re.search(r'\bwhere\s+is\s+(?:the\s+flight\s+|flight\s+)?([A-Za-z0-9\-]+)\b', text_lower)
-        if m_where_is:
-            raw_target = m_where_is.group(1).strip()
-            if raw_target.lower() not in ("you", "it", "this", "that", "he", "she", "my", "your", "the", "model", "we"):
-                target_f = raw_target.upper()
-                return [{
-                    "action": "flight_search",
-                    "query": target_f,
-                    "progress_phrase": f"Scanning active radar and positioning telemetry for flight {target_f}, {sal}..."
-                }]
-
-        m_show_airline = re.search(r'\b(?:show|display|find|list|track)\s+([A-Za-z0-9\s]+?)\s+flights?\b', text_lower)
-        if m_show_airline:
-            raw_airline = m_show_airline.group(1).strip()
-            if raw_airline.lower() not in ("all", "active", "military", "me", "some", "the", "commercial") and not any(w in raw_airline.lower().split() for w in ("nearest", "nearby", "local")):
-                return [{
-                    "action": "flight_search",
-                    "query": raw_airline,
-                    "progress_phrase": f"Scanning live airspace radar for {raw_airline} flights, {sal}..."
-                }]
-
-        m_last_flights = re.search(r'\b(?:last|recent|past)\s+flights?\s+(?:of|for)\s+([A-Za-z0-9\-]+)\b', text_lower)
-        if m_last_flights:
-            target_tail = m_last_flights.group(1).strip().upper()
-            return [{
-                "action": "flight_history",
-                "query": target_tail,
-                "progress_phrase": f"Retrieving historical flight legs for {target_tail} via OpenSky Network, {sal}..."
-            }]
-
         plan_steps = []
 
         EXCLUDED_LOCATIONS = {
@@ -728,25 +544,10 @@ Rules:
         has_layer_action = bool(re.search(LAYER_ACTION_VERBS, text_lower))
 
         has_traffic = any(re.search(rf'\b{w}\b', text_lower) for w in ["traffic", "congestion", "street congestion", "road", "roads", "flow", "jam", "commute", "highway"]) and "air traffic" not in text_lower
-        has_flight = (has_layer_action or any(w in text_lower for w in ["track", "flights in", "flights over", "flight radar", "airspace"])) and any(w in text_lower for w in ["flight", "flights", "aircraft", "plane", "planes", "radar", "airspace", "ads-b", "adsb", "chase", "air traffic"])
         has_weather = any(w in text_lower for w in ["weather", "forecast", "rain", "temperature", "storm", "wind", "atmospheric", "pull the weather"])
-        has_satellites = (has_layer_action or any(w in text_lower for w in ["track", "orbit"])) and any(kw in text_lower for kw in [
-            "satellite", "satellites", "iss tracking", "track iss", "orbital tracking", "track satellite"
-        ])
-        has_ground_intel = (has_layer_action or any(kw in text_lower for kw in ["ground media", "ground footage", "ground intel", "photos of", "footage of", "videos in"])) and any(w in text_lower for w in [
-            "ground media", "ground footage", "open source media", "photos of", "videos in", "footage of",
-            "footage in", "clips in", "citizen report", "what's happening on the ground",
-            "whats happening on the ground", "ground evidence", "show videos", "show photos", "show footage",
-            "stuffs", "stuff", "show me some stuffs", "show me some stuff", "show me stuffs",
-            "show me footages", "show me clips", "show clips", "visual intelligence", "ground intel"
-        ]) and not any(w in text_lower for w in ["what model", "which model", "about yourself", "how do you work", "who made you"])
-        has_vessels = (has_layer_action or any(w in text_lower for w in ["track", "scan", "ships in", "vessels in"])) and any(w in text_lower for w in [
-            "vessel", "vessels", "ship", "ships", "maritime", "ais", "warship", "warships",
-            "carrier", "carriers", "naval", "tanker", "tankers", "cargo ship", "boat", "boats", "port traffic"
-        ])
 
         tw_loc = ""
-        if has_traffic or has_weather or has_flight or has_vessels or has_satellites or has_ground_intel:
+        if has_traffic or has_weather:
             m_tw = re.search(r'\b(?:in|at|around|for|over|near)\s+([a-zA-Z0-9\s,\.\-]{2,30})', text_lower)
             if m_tw:
                 raw_tw = m_tw.group(1).strip()
@@ -786,9 +587,6 @@ Rules:
         has_media = any(w in text_lower for w in ["pause music", "resume music", "play music", "next track", "previous track", "stop music"])
         has_news = any(kw in text_lower for kw in [
             "live news", "world news", "breaking news", "news broadcast", "sigint broadcast", "latest news"
-        ])
-        has_conflicts = any(kw in text_lower for kw in [
-            "conflict zone", "warzone", "war zones", "active conflicts", "global conflicts"
         ])
         has_annotate = any(w in text_lower for w in [
             "annotate", "mark this area", "mark area", "draw boundary", "defense zone",
@@ -853,29 +651,6 @@ Rules:
                     "progress_phrase": f"Which city or region would you like atmospheric telemetry for, {sal}?"
                 })
 
-        if has_flight:
-            plan_steps.append({
-                "action": "flights",
-                "query": loc_candidate,
-                "progress_phrase": f"Scanning global ADS-B military and civilian airspace transponders, {sal}..."
-            })
-
-        if has_ground_intel:
-            plan_steps.append({
-                "action": "ground_intel",
-                "location": loc_candidate or "Coimbatore",
-                "progress_phrase": f"Extracting georeferenced open-source media and video footage for {(loc_candidate or 'Coimbatore').title()}, {sal}..."
-            })
-
-        if has_vessels:
-            plan_steps.append({
-                "action": "vessels",
-                "location": loc_candidate or "",
-                "query": user_text,
-                "progress_phrase": f"Scanning maritime AIS transponders and naval vessel corridors, {sal}..."
-            })
-
-
         if has_briefing:
             plan_steps.append({
                 "action": "briefing",
@@ -901,19 +676,6 @@ Rules:
                 "action": "live_news",
                 "query": user_text,
                 "progress_phrase": f"Tuning into global SIGINT and news broadcasts, {sal}..."
-            })
-
-        if has_satellites:
-            plan_steps.append({
-                "action": "satellites",
-                "query": loc_candidate or "ISS",
-                "progress_phrase": f"Acquiring real-time orbital tracking and satellite ephemeris, {sal}..."
-            })
-
-        if has_conflicts:
-            plan_steps.append({
-                "action": "conflicts",
-                "progress_phrase": f"Aggregating geopolitical and active warzone intelligence telemetry, {sal}..."
             })
 
         return plan_steps
@@ -988,27 +750,6 @@ Rules:
                     if res.get("lat") is not None and res.get("lon") is not None:
                         active_lat = res.get("lat")
                         active_lon = res.get("lon")
-                    # Automatically fetch and emit open-source ground media for newly navigated place
-                    try:
-                        from modules.ground_intel import get_ground_intel_client
-                        g_client = get_ground_intel_client()
-                        media_res = g_client.get_ground_media_in_area(
-                            location=target_label,
-                            lat=res.get("lat"),
-                            lon=res.get("lon")
-                        )
-                        pts = media_res.get("points") or media_res.get("media_points") or []
-                        if pts:
-                            want_open = bool(step.get("open_media") or any(s.get("action") == "ground_intel" for s in steps))
-                            if want_open:
-                                self.tool_tactical_layer("groundMedia", True)
-                            self.bus.emit("control_ground_intel", {
-                                "location": target_label,
-                                "points": pts,
-                                "open_first": want_open
-                            })
-                    except Exception as e:
-                        pass
 
 
                 elif action == "traffic":
@@ -1028,21 +769,6 @@ Rules:
                     w = res.get("weather", {})
                     obs["result"] = f"Atmospheric readings in {w.get('city', step['location'])}: {w.get('condition')}, {w.get('temp_f')}°F ({w.get('temp_c')}°C), wind {w.get('wind_kmh')} km/h."
 
-                elif action == "flights":
-                    res = self.tool_flight_radar()
-                    count = res.get("count", 0)
-                    obs["result"] = f"ADS-B radar active: {count} military contacts airborne with live transponder telemetry."
-
-                elif action == "flight_search":
-                    q = step.get("query", "")
-                    res = self.tool_flight_search(q)
-                    obs["result"] = res.get("summary", f"Flight search executed for {q}.")
-
-                elif action == "flight_history":
-                    q = step.get("query", "")
-                    res = self.tool_flight_history(q)
-                    obs["result"] = res.get("summary", f"Flight history retrieved for {q}.")
-
                 elif action == "annotate":
                     res = self.tool_annotate_area(
                         location_or_target=step.get("location", ""),
@@ -1060,93 +786,8 @@ Rules:
                     ))
 
 
-                elif action == "ground_intel":
-                    loc = step.get("location") or ""
-                    is_generic = not loc or str(loc).lower() in ("current", "here", "this place", "this area", "viewing right now", "now", "sector", "none", "random", "a random place")
-                    target_loc = active_location if (is_generic and active_location) else (loc if not is_generic else "")
-                    use_lat = active_lat if (is_generic and active_lat is not None) else None
-                    use_lon = active_lon if (is_generic and active_lon is not None) else None
-
-                    from modules.ground_intel import get_ground_intel_client
-                    client = get_ground_intel_client()
-                    query_loc = target_loc or (f"{use_lat:.4f},{use_lon:.4f}" if use_lat is not None and use_lon is not None else "Coimbatore")
-                    media_res = client.get_ground_media_in_area(
-                        lat=use_lat,
-                        lon=use_lon,
-                        location=query_loc,
-                        radius_km=35.0,
-                        limit=12
-                    )
-                    pts = media_res.get("media_points") or media_res.get("points") or []
-                    count = len(pts)
-                    loc_display = media_res.get("location") or target_loc or "Active Sector"
-                    top_titles = [p.get("title", "") for p in pts[:3]]
-                    self.tool_tactical_layer("groundMedia", True)
-                    self.bus.emit("control_tactical_layer", {"layer": "groundMedia", "state": True, "location": loc_display})
-                    self.bus.emit("control_ground_intel", {"location": loc_display, "points": pts, "open_first": True})
-                    obs["result"] = f"Identified {count} geolocated open-source intelligence nodes across {loc_display}: {'; '.join(top_titles)}."
-                    self.task_manager.add_finding(task.task_id, TaskFinding(
-                        title=f"Ground Telemetry: {loc_display}",
-                        url="#world-telemetry",
-                        snippet=f"{count} media nodes verified | Top: {top_titles[0] if top_titles else 'None'}",
-                        source="ground_intel",
-                        extra=media_res
-                    ))
-
-                elif action == "vessels":
-                    loc = step.get("location") or ""
-                    q = step.get("query") or ""
-                    from modules.maritime_intel import get_maritime_client
-                    client = get_maritime_client()
-                    v_res = client.get_vessels_in_area(limit=40)
-                    v_list = v_res.get("vessels", [])
-                    count = len(v_list)
-                    top_names = [f"{v.get('name')} ({v.get('type')})" for v in v_list[:3]]
-                    self.bus.emit("control_tactical_layer", {"layer": "vessels", "state": True})
-                    obs["result"] = f"Scanning maritime AIS transponders. Tracked {count} active vessels in sector: {'; '.join(top_names)}."
-                    self.task_manager.add_finding(task.task_id, TaskFinding(
-                        title=f"Maritime AIS Fleet: {count} Vessels",
-                        url="#world-telemetry",
-                        snippet=f"Active naval & commercial contacts: {', '.join(top_names[:2])}",
-                        source="maritime_intel",
-                        extra=v_res
-                    ))
-
-                elif action == "satellites":
-                    res = self.tool_osiris_satellites(step.get("query", "ISS"))
-                    obs["result"] = f"Tracked satellite telemetry: {res.get('name', 'Object')} at {res.get('lat', 0):.2f}°, {res.get('lng', 0):.2f}°."
-
-                elif action == "conflicts":
-                    res = self.tool_osiris_conflicts()
-                    obs["result"] = f"Monitored {res.get('activeWarzones', 0)} active warzones across global theatres."
-
-                elif action == "cyber_recon":
-                    res = self.tool_osiris_cyber_recon(step.get("target", "target"))
-                    obs["result"] = f"Completed OSINT cyber recon sweep for {step.get('target')}."
-
-                elif action == "osint_investigate":
-                    tgt = str(step.get("target") or user_text).strip().strip("'\"<>:;,?")
-                    from core.investigation_gate import request_investigation
-                    gate_res = request_investigation(tgt, source="cognitive", via="cognitive_loop")
-                    target_obj = gate_res.get("result")
-                    if target_obj:
-                        from core.orchestrator import format_investigation_summary
-                        summary_text = format_investigation_summary(target_obj)
-                        obs["result"] = summary_text
-                        self.task_manager.add_finding(task.task_id, TaskFinding(
-                            title=f"OSINT: {tgt}",
-                            url=f"file://{target_obj.report_path}" if getattr(target_obj, 'report_path', None) else "#osint",
-                            snippet=summary_text,
-                            source="osint_investigate",
-                            extra=target_obj.to_dict() if hasattr(target_obj, "to_dict") else {}
-                        ))
-                    elif gate_res.get("action") == "clarify":
-                        obs["result"] = gate_res.get("message") or f"Which target shall we investigate, {sal}?"
-                    else:
-                        obs["result"] = f"Investigation directive for '{tgt}' routed through central investigation gate."
-
                 elif action == "directions":
-                    res = self.tool_osiris_directions(step.get("from", "Origin"), step.get("to", "Destination"))
+                    res = self.tool_directions(step.get("from", "Origin"), step.get("to", "Destination"))
                     obs["result"] = f"Computed Valhalla turn-by-turn road route between {step.get('from')} and {step.get('to')}."
 
                 elif action == "git_intel":

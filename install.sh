@@ -51,12 +51,6 @@ fi
 
 # ── Python deps ───────────────────────────────────────────────
 "$VENV_BIN/python3" -m pip install -e .
-"$VENV_BIN/python3" -m pip install sherlock-project maigret holehe
-
-# ── Playwright (headless browser for verification) ────────────
-echo "  installing playwright chromium..."
-"$VENV_BIN/python3" -m pip install playwright
-"$VENV_BIN/python3" -m playwright install chromium 2>/dev/null || true
 
 # ── Ollama Check (Optional — Local Fallback) ──────────────────
 echo ""
@@ -117,13 +111,13 @@ cat > ~/.local/share/applications/jarvis.desktop << EOF
 Version=1.0
 Type=Application
 Name=J.A.R.V.I.S.
-GenericName=OSINT Assistant
-Comment=Autonomous OSINT Assistant — zero APIs, fully local
+GenericName=Personal Assistant
+Comment=Autonomous Personal Assistant — runs keyless and fully local
 Exec=$VENV_BIN/python3 $INSTALL_DIR/jarvis.py
 Icon=$ICON_PATH
 Terminal=false
-Categories=Security;Network;
-Keywords=osint;recon;investigation;security;pentest;jarvis;
+Categories=Utility;Office;
+Keywords=assistant;voice;calendar;email;weather;maps;jarvis;
 StartupNotify=true
 StartupWMClass=JARVIS
 EOF

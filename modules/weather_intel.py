@@ -95,7 +95,7 @@ class WeatherIntelEngine:
 
         # 2. Fast IP Geolocation Probe (1.8s timeout)
         try:
-            req = urllib.request.Request('https://ipapi.co/json/', headers={'User-Agent': 'JARVIS-OSINT/2.0'})
+            req = urllib.request.Request('https://ipapi.co/json/', headers={'User-Agent': 'JARVIS-Weather/2.0'})
             with urllib.request.urlopen(req, timeout=1.8) as resp:
                 data = json.loads(resp.read().decode('utf-8'))
                 if data.get('latitude') and data.get('longitude'):

@@ -49,54 +49,6 @@ ACRONYM_WAKE_REGEX = re.compile(
     re.IGNORECASE
 )
 
-# Documented constant list of investigation verbs and phrases
-INVESTIGATION_PHRASES = [
-    "investigation into",
-    "investigation of",
-    "investigation on",
-    "investigation",
-    "look into",
-    "dig into",
-    "run osint on",
-    "osint on",
-    "recon",
-    "stalk",
-    "trace",
-    "find profiles for",
-    "find profiles of",
-    "find profile for",
-    "find profile of",
-    "find accounts for",
-    "find accounts of",
-    "find account for",
-    "find account of",
-    "find out who",
-    "who is",
-    "check if",
-    "search for the username",
-    "search for the user",
-    "search for the account",
-    "search for the profile",
-    "search for username",
-    "search for user",
-    "search for account",
-    "search for profile",
-    "search username",
-    "search user",
-    "search account",
-    "search profile",
-    "deep_scan",
-    "dox",
-    "investigate",
-]
-
-CONVERSATIONAL_INVESTIGATION_PATTERNS = [
-    # E.g. "do you think the police will investigate", "should I investigate", "I don't want to investigate"
-    re.compile(r'\b(?:do\s+you\s+think|should\s+(?:i|we|anyone|the\s+police)|(?:i|we)\s+don\'?t\s+want\s+to|why\s+(?:would|did|should)\s+(?:anyone|they|you|we|the\s+police)|will\s+(?:they|the\s+police|anyone)|did\s+(?:they|the\s+police)|is\s+it\s+(?:legal|safe|possible|worth\s+it)\s+to|how\s+do\s+(?:people|they|police))\b.*\b(?:investigate|investigation|recon|stalk|trace)\b', re.IGNORECASE),
-    re.compile(r'\b(?:what\s+do\s+you\s+think\s+about|tell\s+me\s+about\s+the\s+concept\s+of|how\s+does\s+an?)\b.*\b(?:investigate|investigation)\b', re.IGNORECASE),
-    re.compile(r'\b(?:what\s+is\s+an?\s+investigation|definition\s+of\s+investigation)\b', re.IGNORECASE),
-]
-
 EXCLUSION_PATTERNS = [
     # Plain search engine queries
     re.compile(r'^(?:search\s+google(?:\s+for)?|google\s+search(?:\s+for)?|search\s+the\s+web(?:\s+for)?|web\s+search(?:\s+for)?)\b', re.IGNORECASE),
@@ -202,108 +154,6 @@ def _clean_target_str(raw: str) -> str:
     if cleaned.lower() in generic:
         return ""
     return cleaned
-
-
-def extract_investigation_intent(cleaned_text: str, raw_text: str = "") -> Optional[Dict[str, Any]]:
-    """
-    Scans cleaned_text for an investigation request using INVESTIGATION_PHRASES,
-    handling negative conversational uses, exclusions, mid-sentence occurrences,
-    and multi-word targets.
-    """
-    if not cleaned_text:
-        return None
-
-    # 1. Negative conversational uses
-    for pat in CONVERSATIONAL_INVESTIGATION_PATTERNS:
-        if pat.search(cleaned_text):
-            return None
-
-    # 2. General exclusions
-    for pat in EXCLUSION_PATTERNS:
-        if pat.search(cleaned_text):
-            return None
-
-    lower = cleaned_text.lower().strip()
-
-    # 3. Special construct A: "(who is|look up) <target> online"
-    m_who = re.search(r'\b(?:who\s+is|look\s+up)\s+(.+?)\s+online(?:\s*[\?!.]*)?$', lower)
-    if m_who:
-        target = m_who.group(1).strip()
-        raw_start = cleaned_text.lower().find(target)
-        raw_target = cleaned_text[raw_start:raw_start + len(target)] if raw_start != -1 else target
-        return {
-            "target": _clean_target_str(raw_target),
-            "is_explicit": False,
-            "matched_phrase": "who is X online",
-        }
-
-    # 4. Special construct B: "check if <target> exists (online)?"
-    m_exists = re.search(r'\bcheck\s+(?:if\s+)?(.+?)\s+exists(?:\s+online)?(?:\s*[\?!.]*)?$', lower)
-    if m_exists:
-        target = m_exists.group(1).strip()
-        raw_start = cleaned_text.lower().find(target)
-        raw_target = cleaned_text[raw_start:raw_start + len(target)] if raw_start != -1 else target
-        return {
-            "target": _clean_target_str(raw_target),
-            "is_explicit": False,
-            "matched_phrase": "check if X exists",
-        }
-
-    # 5. Special construct C: "has <target> been (breached|pwned|leaked)" and email breach
-    m_breach = re.search(r'\b(?:has\s+)?(.+?)\s+been\s+(?:breached|pwned|leaked)(?:\s*[\?!.]*)?$', lower)
-    m_breach_colon = re.search(r'\b(?:has\s+(?:this\s+)?email\s+been\s+(?:breached|pwned|leaked)\s*[:\-]?\s*)(.+?)(?:\s*[\?!.]*)?$', lower)
-    m_em_breach = re.search(r'\b(?:email\s+breach(?:\s+check)?|check\s+email\s+breach)\s+(.+?)(?:\s*[\?!.]*)?$', lower)
-
-    for m_cand, phrase_label in ((m_breach_colon, "has email been breached"), (m_breach, "has email been breached"), (m_em_breach, "email breach")):
-        if m_cand:
-            target = m_cand.group(1).strip()
-            raw_start = cleaned_text.lower().find(target)
-            raw_target = cleaned_text[raw_start:raw_start + len(target)] if raw_start != -1 else target
-            return {
-                "target": _clean_target_str(raw_target),
-                "is_explicit": False,
-                "matched_phrase": phrase_label,
-            }
-
-    # 6. Standalone / Empty investigation phrasing
-    m_ambig = re.match(
-        r'^(?:(?:start\s+(?:an?\s+)?(?:investigation|recon))|(?:investigate|recon|stalk|trace)(?:\s+(?:someone|something|target|person|anyone))?)$',
-        lower
-    )
-    if m_ambig:
-        return {
-            "target": "",
-            "is_explicit": False,
-            "matched_phrase": m_ambig.group(0),
-        }
-
-    # 7. Match any phrase from INVESTIGATION_PHRASES anywhere in the sentence
-    is_natural_request = False
-    if raw_text:
-        raw_lower = raw_text.lower()
-        if any(p in raw_lower for p in [
-            "can you", "could you", "would you", "i want you to", "i need you to",
-            "please", "look into", "dig into", "find out who", "who is", "check if",
-            "search for", "find accounts"
-        ]):
-            is_natural_request = True
-
-    sorted_phrases = sorted(INVESTIGATION_PHRASES, key=lambda p: len(p), reverse=True)
-    for phrase in sorted_phrases:
-        pattern = r'\b' + re.escape(phrase) + r'\b'
-        match = re.search(pattern, lower)
-        if match:
-            end_idx = match.end()
-            raw_target = cleaned_text[end_idx:].strip()
-            is_explicit = (not is_natural_request) and (match.start() == 0 and phrase in ("investigate", "stalk", "recon", "deep_scan", "dox", "run osint on"))
-            clean_tgt = _clean_target_str(raw_target)
-            return {
-                "target": clean_tgt,
-                "is_explicit": is_explicit and bool(clean_tgt),
-                "matched_phrase": phrase,
-            }
-
-    return None
 
 
 def log_intent_decision(cleaned_text: str, matched_rule: str, outcome: str) -> None:
@@ -415,9 +265,6 @@ class AgentRouter:
             return True, ack, None, "creator_provenance"
 
         # ── 0. Mode Switch Commands ─────────────────────
-        if any(kw in text_lower for kw in ["osint mode", "war room", "recon mode", "tactical mode", "war mode", "warm mode", "warm room", "engage osint", "engage war"]):
-            self.event_bus.emit("set_app_mode", {"mode": "osint"})
-            return True, f"Tactical intelligence and target reconnaissance mode engaged, {sal}.", None, "mode_switch_osint"
 
         if any(kw in text_lower for kw in ["partner mode", "assistant mode", "casual mode", "companion mode", "executive mode"]):
             self.event_bus.emit("set_app_mode", {"mode": "partner"})
@@ -472,57 +319,6 @@ class AgentRouter:
                     self.task_manager.complete_task(surf_task.task_id, f"Loaded internal surface: {finding.title}")
                     return True, f"Opening {finding.title} inside the internal browser surface.", surf_task, "followup_select"
             return True, "No active search results to select from.", None, "followup_select"
-
-        # ── 2.5 OSINT Investigation Fast-Path ─────────────
-        inv_intent = extract_investigation_intent(cleaned_text, raw_text=text_strip)
-        if inv_intent is not None:
-            target_cand = inv_intent["target"]
-            is_explicit = inv_intent["is_explicit"]
-            matched_phrase = inv_intent["matched_phrase"]
-
-            target_sanitized = target_cand
-            target_type = "username"
-
-            from core.input_parser import parse, is_classifiable_target
-            from core.config import get_config
-            always_confirm = bool(get_config("ALWAYS_CONFIRM_INVESTIGATIONS", False))
-
-            if source != "voice":
-                # Typed commands require a classifiable target
-                if not target_cand or not is_classifiable_target(target_cand):
-                    clarification_msg = f"Which target username, email, domain, or IP shall we investigate, {sal}?"
-                    log_intent_decision(cleaned_text, f"investigation:{matched_phrase}", "clarification")
-                    return True, clarification_msg, None, "clarification"
-
-            if target_cand and is_classifiable_target(target_cand):
-                parsed = parse(target_cand)
-                if parsed.target_type in ("username", "name"):
-                    target_sanitized = target_cand
-                else:
-                    target_sanitized = parsed.value
-                target_type = parsed.target_type
-
-            should_open_brief = (source == "voice") or (not is_explicit) or always_confirm or (not target_sanitized)
-            outcome = "brief_modal" if should_open_brief else "immediate_run"
-
-            rule_name = f"investigation:{matched_phrase}"
-            log_intent_decision(cleaned_text, rule_name, outcome)
-
-            task = self.task_manager.create_task(
-                type_=TaskType.OSINT_INVESTIGATE.value,
-                title=f"OSINT: {target_sanitized or 'Brief'}",
-                data={
-                    "target": target_sanitized,
-                    "target_type": target_type,
-                    "query": text_strip,
-                    "cleaned_query": cleaned_text,
-                    "is_explicit": is_explicit,
-                    "should_open_brief": should_open_brief,
-                    "outcome": outcome,
-                }
-            )
-            ack = f"Initiating OSINT reconnaissance on {target_sanitized}, {sal}." if target_sanitized else f"Opening investigation brief, {sal}."
-            return True, ack, task, "osint_investigate"
 
         # ── 3. Autonomous Terminal / System Commands ──────
         cmd_candidate = None
@@ -800,31 +596,6 @@ class AgentRouter:
             )
             return True, f"Auditing repository telemetry and version control status, {sal}.", task, "git_intel"
 
-        elif action == "flights":
-            task = self.task_manager.create_task(
-                type_=TaskType.FLIGHT_INTEL.value,
-                title="Tactical Airspace Radar",
-                data={"query": text_strip}
-            )
-            return True, "Locking onto global military airspace and ADS-B radar feeds.", task, "flight_intel"
-
-        elif action == "satellites":
-            sat_name = str(primary_step.get("query", "ISS")).upper()
-            task = self.task_manager.create_task(
-                type_=TaskType.SATELLITE_TRACK.value,
-                title=f"Orbital Tracking: {sat_name}",
-                data={"query": sat_name}
-            )
-            return True, f"Acquiring real-time orbital telemetry for {sat_name}, {sal}.", task, "satellite_track"
-
-        elif action == "conflicts":
-            task = self.task_manager.create_task(
-                type_=TaskType.CONFLICT_INTEL.value,
-                title="Global Conflict & Warzone Intelligence",
-                data={"query": text_strip}
-            )
-            return True, f"Synthesizing active warzone telemetry and frontline geometry, {sal}.", task, "conflict_intel"
-
         elif action == "directions":
             task = self.task_manager.create_task(
                 type_=TaskType.DIRECTIONS.value,
@@ -832,29 +603,6 @@ class AgentRouter:
                 data={"query": text_strip}
             )
             return True, f"Computing precision turn-by-turn road route and maneuvers, {sal}.", task, "directions"
-
-        elif action == "osint_investigate":
-            tgt = str(primary_step.get("target") or text_strip).strip().strip("'\"<>:;,?")
-            from core.input_parser import parse, is_classifiable_target
-            if not is_classifiable_target(tgt):
-                return True, f"Which target username, email, domain, or IP shall we investigate, {sal}?", None, "clarification"
-            parsed = parse(tgt)
-            target_sanitized = parsed.value
-            task = self.task_manager.create_task(
-                type_=TaskType.OSINT_INVESTIGATE.value,
-                title=f"OSINT: {target_sanitized}",
-                data={"target": target_sanitized, "target_type": parsed.target_type, "query": text_strip, "is_explicit": False}
-            )
-            return True, f"Initiating OSINT target reconnaissance on {target_sanitized}, {sal}.", task, "osint_investigate"
-
-        elif action == "cyber_recon":
-            tgt = primary_step.get("target", "target")
-            task = self.task_manager.create_task(
-                type_=TaskType.CYBER_RECON.value,
-                title=f"Cyber RECON: {tgt}",
-                data={"target": tgt, "query": text_strip}
-            )
-            return True, f"Initiating OSINT cyber intelligence sweep on {tgt}, {sal}.", task, "cyber_recon"
 
         elif action == "live_news":
             task = self.task_manager.create_task(
@@ -882,24 +630,6 @@ class AgentRouter:
             )
             return True, f"Querying live traffic telemetry and GIS nodes for {loc_clean.title()}, {sal}.", task, "traffic_intel"
 
-
-        elif action == "ground_intel":
-            loc_clean = primary_step.get("location", "").strip() or "Coimbatore"
-            task = self.task_manager.create_task(
-                type_=TaskType.TACTICAL_GOAL.value,
-                title=f"Ground Intel: {loc_clean.title()}",
-                data={"original_prompt": text_strip, "steps": steps}
-            )
-            return True, f"Extracting georeferenced open-source media and video footage for {loc_clean.title()}, {sal}.", task, "tactical_goal"
-
-        elif action == "vessels":
-            loc_clean = primary_step.get("location", "").strip()
-            task = self.task_manager.create_task(
-                type_=TaskType.TACTICAL_GOAL.value,
-                title=f"Maritime AIS Fleet{': ' + loc_clean.title() if loc_clean else ''}",
-                data={"original_prompt": text_strip, "steps": steps}
-            )
-            return True, f"Scanning maritime AIS transponders and naval vessel corridors, {sal}.", task, "tactical_goal"
 
         elif action == "nav":
             loc_clean = primary_step.get("location", "").strip()

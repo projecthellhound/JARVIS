@@ -60,13 +60,10 @@ try:
     import speech_recognition as sr
 except ImportError:
     sr = None
-from core.target_model import Target
-from core.case_brief import CaseBrief, parse_brief_with_slm
 from core.wake_word import WakeWordEngine
 from core.jarvis_memory import JarvisMemory
 from narrative.jarvis_voice import JarvisVoice
 from narrative.session_memory import SessionMemory
-from memory.lessons_store import LessonsStore
 
 ROOT = Path(__file__).parent
 HTML_PATH = ROOT / "app.html"
@@ -145,67 +142,6 @@ def _sanitize_exif(exif_dict: dict) -> dict:
     return sanitized
 
 
-def check_case_slug_exists(slug: str) -> Tuple[bool, Optional[Dict[str, Any]]]:
-    """
-    Checks if a case already exists on disk in CASES_DIR or ~/.jarvis/cases.
-    Returns (exists, case_summary_dict_or_None).
-    """
-    from core.target_model import CASES_DIR
-    clean_slug = re.sub(r'[^a-zA-Z0-9_\-\.]', '_', slug).strip('._-')
-    if not clean_slug:
-        return False, None
-
-    candidate_dirs = [
-        CASES_DIR / clean_slug,
-        Path.home() / ".jarvis" / "cases" / clean_slug,
-    ]
-    for d in candidate_dirs:
-        case_file = d / "case.json"
-        if case_file.exists() and case_file.is_file():
-            try:
-                data = json.loads(case_file.read_text(encoding="utf-8"))
-                summary = {
-                    "slug": clean_slug,
-                    "primary": data.get("primary", clean_slug),
-                    "target_type": data.get("target_type", "unknown"),
-                    "risk_score": data.get("risk_score", 0),
-                    "breaches_count": len(data.get("breaches", [])),
-                    "entities_count": len(data.get("entities", [])),
-                    "last_updated": data.get("last_updated", "unknown"),
-                    "case_title": data.get("case_title", ""),
-                }
-                return True, summary
-            except Exception:
-                return True, {"slug": clean_slug, "primary": clean_slug}
-        elif d.is_dir():
-            return True, {"slug": clean_slug, "primary": clean_slug}
-    return False, None
-
-
-def get_next_available_slug(base_slug: str) -> str:
-    """
-    Suggests the next available numeric suffix e.g. octocat-2, octocat-3.
-    """
-    clean_base = re.sub(r'[^a-zA-Z0-9_\-\.]', '_', base_slug).strip('._-')
-    if not clean_base:
-        clean_base = "case"
-
-    m = re.match(r'^(.*?)-(\d+)$', clean_base)
-    if m:
-        root = m.group(1)
-        idx = int(m.group(2)) + 1
-    else:
-        root = clean_base
-        idx = 2
-
-    while True:
-        candidate = f"{root}-{idx}"
-        exists, _ = check_case_slug_exists(candidate)
-        if not exists:
-            return candidate
-        idx += 1
-
-
 def ground_extracted_hints(hints: dict, raw_text: str, identifiers: list = None) -> dict:
     """
     Validates extracted hints against user's raw narrative and identifiers.
@@ -256,33 +192,6 @@ def ground_extracted_hints(hints: dict, raw_text: str, identifiers: list = None)
     return grounded
 
 
-def cleanup_stale_staging_folders():
-    """
-    Deletes staging folders older than 24 hours inside cases/.staging/.
-    Never touches real case folders.
-    """
-    from core.target_model import CASES_DIR
-    candidate_bases = [
-        CASES_DIR / ".staging",
-        Path.home() / ".jarvis" / "cases" / ".staging",
-    ]
-    cutoff = time.time() - (24 * 3600)
-    for staging_base in candidate_bases:
-        if not staging_base.exists() or not staging_base.is_dir():
-            continue
-        try:
-            for p in staging_base.iterdir():
-                if p.is_dir() and _SESSION_ID_REGEX.match(p.name):
-                    try:
-                        mtime = p.stat().st_mtime
-                        if mtime < cutoff:
-                            shutil.rmtree(p, ignore_errors=True)
-                    except Exception as err:
-                        print(f"[desktop] Staging folder cleanup notice: {err}")
-        except Exception as e:
-            print(f"[desktop] Staging base scan notice: {e}")
-
-
 def _process_and_save_image(raw_bytes: bytes, dest_dir: Path, prefix: str = "img_") -> Tuple[Optional[Path], Optional[Dict[str, Any]], Optional[str]]:
     """
     Validates, decompresses-checks, and saves an image to dest_dir.
@@ -314,13 +223,8 @@ def _process_and_save_image(raw_bytes: bytes, dest_dir: Path, prefix: str = "img
     dest_path = dest_dir / fname
     dest_path.write_bytes(raw_bytes)
 
-    try:
-        from modules.image_geolocator import extract_exif_metadata
-        exif = extract_exif_metadata(str(dest_path))
-    except Exception:
-        exif = {}
-
-    sanitized_exif = _sanitize_exif(exif)
+    # EXIF extraction moved to Roxz along with image geolocation.
+    sanitized_exif = _sanitize_exif({})
     return dest_path, sanitized_exif, None
 
 
@@ -1057,16 +961,11 @@ class JarvisAPI:
     def __init__(self, initial_mode: str = "full"):
         self._window = None
         self._window_mode = "hud" if (initial_mode or "").lower() in ("hud", "voiceos", "mini", "capsule", "pill") else "full"
-        self._target: Target = None
         self._memory = SessionMemory()
         from narrative.jarvis_voice import get_jarvis_voice
         self._voice = get_jarvis_voice()
         from core.jarvis_reasoning_loop import JarvisCognitiveLoop
         self._cognitive_loop = JarvisCognitiveLoop(voice_engine=self._voice)
-        self._lessons_store = LessonsStore()
-        self._orch = None
-        self._stalk_loop = None
-        self._stalk_task = None
         self._last_entity = None  # Track for false-positive command
         self._wake_window_expires = 0.0
         self._msg_t0 = 0.0
@@ -1149,10 +1048,6 @@ class JarvisAPI:
         # Async Background Initialization for Instant App Launch (<0.2s)
         self._wake_engine = None
         threading.Thread(target=self._async_init_wake_engine, daemon=True).start()
-        try:
-            cleanup_stale_staging_folders()
-        except Exception as e:
-            print(f"[desktop] Staging cleanup notice: {e}")
 
     # ── Multi-agent framework bridge ─────────────────────────────
     def _init_agent_bridge(self):
@@ -1320,16 +1215,6 @@ class JarvisAPI:
         self._wake_window_expires = 0.0
         self._emit("jarvis_vad_speech_end", {})
 
-    def _get_orchestrator(self):
-        if getattr(self, "_orch", None) is None:
-            from core.orchestrator import Orchestrator
-            self._orch = Orchestrator(
-                on_status=getattr(self, "_on_status", None),
-                on_find=getattr(self, "_on_find", None),
-                on_done=lambda t: getattr(self, "_on_done", lambda *a, **k: None)(t, aborted=False),
-                lessons_store=getattr(self, "_lessons_store", None),
-            )
-        return self._orch
 
     def set_window(self, window):
         self._window = window
@@ -1343,13 +1228,8 @@ class JarvisAPI:
             get_system_commander().set_debrief_callback(self._on_command_debrief)
         except Exception as e:
             print(f"[desktop] SystemCommander debrief hook error: {e}")
-        try:
-            from core.investigation_gate import register_handler
-            register_handler(self.request_investigation)
-            global _active_api_instance
-            _active_api_instance = self
-        except Exception as e:
-            print(f"[desktop] Notice registering investigation gate: {e}")
+        global _active_api_instance
+        _active_api_instance = self
 
     def process_input(self, text: str, submit_time: Optional[float] = None, source: str = "typed"):
         if submit_time is not None:
@@ -1540,7 +1420,7 @@ class JarvisAPI:
         self._emit("set_earth_visual_style", {"style": canonical})
 
     def _execute_tactical_patrol(self, action: str):
-        """Control autonomous global recon patrol mode."""
+        """Control autonomous globe patrol mode."""
         act = "stop" if any(w in str(action).lower() for w in ("stop", "cease", "cancel", "end", "off", "0", "false")) else "start"
         print(f"[desktop] Tactical PATROL directive: {act}")
         self._emit("jarvis_play_sfx", {"effect": "radar_ping" if act == "start" else "layer_toggle"})
@@ -2058,15 +1938,9 @@ class JarvisAPI:
                 self._run_ask(f"[DIRECTIVE: Sir commanded to expand to the full tactical console. Address Sir directly as J.A.R.V.I.S., confirming the console expansion with crisp wit.]\nUser: {text}")
                 return
 
-            # Spatial Stage Screen Navigation Commands (Screen 1: Cold Room, Screen 2: Tactical HUD, Screen 3: World Telemetry)
-            if any(p in t_lower for p in ("switch to cold room", "go to cold room", "open cold room", "show cold room", "cold room screen", "the cold room", "glance cold room")):
-                print("[desktop] Navigating spatial camera to The Cold Room (Screen 1).")
-                self._emit("glide_to_coldroom", {})
-                self._emit("jarvis_play_sfx", {"effect": "target_lock"})
-                self._run_ask(f"[DIRECTIVE: Sir requested to glide to The Cold Room (Screen 1). Confirm with crisp J.A.R.V.I.S. wit that the OSINT investigation chamber and correlation graph are in focus.]\nUser: {text}")
-                return
-            elif any(p in t_lower for p in ("switch to tactical hud", "tactical hud", "main hud", "return to hud", "center hud", "hud screen", "switch to main screen")):
-                print("[desktop] Navigating spatial camera to Tactical HUD (Screen 2).")
+            # Spatial Stage Screen Navigation Commands (Screen 1: Tactical HUD, Screen 2: World Telemetry)
+            if any(p in t_lower for p in ("switch to tactical hud", "tactical hud", "main hud", "return to hud", "center hud", "hud screen", "switch to main screen")):
+                print("[desktop] Navigating spatial camera to Tactical HUD (Screen 1).")
                 self._emit("glide_to_hud", {})
                 self._emit("jarvis_play_sfx", {"effect": "speech_ready"})
                 self._run_ask(f"[DIRECTIVE: Sir requested to return to the Tactical HUD (Screen 2). Confirm with calm elegance that the primary HUD core is centered.]\nUser: {text}")
@@ -2109,11 +1983,6 @@ class JarvisAPI:
                     )
                     self._run_ask(sat_prompt)
                     return
-            # Fast-path check: OSINT investigation directives routed through central gate
-            gate_res = self.request_investigation(text, source=source, via="fast_path")
-            if gate_res.get("handled"):
-                return
-
             from core.agent_router import AgentRouter
             router = AgentRouter()
             is_fp, fp_ack, fp_task, fp_cat = router.route_fast_path(text, source=source)
@@ -2124,11 +1993,6 @@ class JarvisAPI:
                     self._speak_and_suppress_echo(fp_ack)
                     self._start_follow_up_window()
                     return
-                elif fp_cat == "osint_investigate":
-                    # Safety fallback via central gate
-                    gate_res2 = self.request_investigation(text, source=source, via="fast_path")
-                    if gate_res2.get("handled"):
-                        return
 
             # 1. Zero-LLM Fast-Path check: system agency controls, volume, media, app launching, mute, terminal, task surface, rules, salutation
             if hasattr(self._voice, 'skills') and self._voice.skills:
@@ -2157,10 +2021,6 @@ class JarvisAPI:
                             self._emit("jarvis_answer", {"text": msg, "mode": "advisor"})
                             self._speak_and_suppress_echo(msg)
                             self._start_follow_up_window()
-                            return
-
-                        # OSINT investigation handled via gate
-                        if payload.get("action_type") == "OSINT_INVESTIGATE":
                             return
 
                         # Custom Rule & Phrase Memory Storage or Direct router responses
@@ -2209,7 +2069,7 @@ class JarvisAPI:
             # 2. Intercept with Short-Term Conversational Context Manager (Layer 4 fast paths)
             eff_text = text
             if getattr(self, '_context_manager', None):
-                curr_target = getattr(self._target, 'primary', None) if self._target else None
+                curr_target = None
                 active_loc = getattr(self, '_active_geo_label', None)
                 cls_type, intent_name, entities, resolved_q = self._context_manager.classify_and_resolve(
                     text, current_target_name=curr_target, active_location=active_loc
@@ -2219,19 +2079,12 @@ class JarvisAPI:
                 # Missing required slot clarification handling
                 pending = self._context_manager.get_active_pending_slot()
                 if pending and not entities.get(pending["slot"]):
-                    prompt_q = pending.get("prompt_asked", "Which target username, email, or domain shall we investigate, Sir?")
+                    prompt_q = pending.get("prompt_asked", "Which location shall I look at, Sir?")
                     self._emit("jarvis_stream_chunk", {"chunk": prompt_q})
                     self._emit("jarvis_answer", {"text": prompt_q, "mode": "advisor"})
                     self._speak_and_suppress_echo(prompt_q)
                     self._start_follow_up_window()
                     return
-
-                # Investigation intent detected from natural language, clarification, or follow-up
-                if intent_name == "investigate" and entities.get("target"):
-                    target_str = entities["target"]
-                    gate_res = self.request_investigation(target_str, source=source, via="context_manager")
-                    if gate_res.get("handled"):
-                        return
 
                 # Tactical Target Lock dispatch
                 if intent_name == "target_lock":
@@ -2317,493 +2170,25 @@ class JarvisAPI:
             except Exception as cog_err:
                 print(f"[desktop] Autonomous reasoning loop notice: {cog_err}")
 
-            # 4. Intent Classification (OSINT Investigation vs Conversation)
-            intent = self._voice.classify_intent(eff_text, self._target)
-            print(f"[TIMING] Intent classified: +{(time.time() - t0)*1000.0:.1f}ms")
-            print(f"[desktop] AI Intent decision: {intent}")
-            if intent["type"] == "investigate" and intent.get("target"):
-                target_str = intent["target"]
-                gate_res = self.request_investigation(
-                    target_str,
-                    source=source,
-                    target_type=intent.get("target_type", "username"),
-                    via="intent_classifier"
-                )
-                if gate_res.get("handled"):
-                    return
-            else:
-                from core.agent_router import log_intent_decision
-                log_intent_decision(eff_text, "conversational_ask", "conversation")
-                self._run_ask(eff_text, t0=t0)
+            # 4. Conversational response
+            from core.agent_router import log_intent_decision
+            log_intent_decision(eff_text, "conversational_ask", "conversation")
+            self._run_ask(eff_text, t0=t0)
         except Exception as e:
             print(f"[desktop] Error processing input: {e}")
             self._emit("error", {"message": f"System error: {str(e)}"})
 
-    def request_investigation(
-        self,
-        text_or_target: str,
-        source: str = "typed",
-        target_type: Optional[str] = None,
-        brief: Optional[Any] = None,
-        extra_data: Optional[Dict[str, Any]] = None,
-        via: str = "direct"
-    ) -> Dict[str, Any]:
-        """
-        The single central gate for all investigation requests.
-        Evaluates origin, natural language markers, ambiguity, and confirmation settings.
-        Decides:
-          - Open brief modal (voice, natural language, unclassifiable target, or always_confirm)
-          - Immediate run (explicit typed command with setting false and confident classification)
-          - Clarification (typed empty/ambiguous directive)
-        Logs decision to data/intent_decisions.log.
-        Returns:
-          {"handled": True, "action": "brief_modal" | "started" | "clarify", "target": str, ...}
-        """
-        raw_text = str(text_or_target or "").strip()
-        from core.agent_router import (
-            normalize_sentence,
-            extract_investigation_intent,
-            _clean_target_str,
-            log_intent_decision,
-            INVESTIGATION_PHRASES,
-            CONVERSATIONAL_INVESTIGATION_PATTERNS,
-            EXCLUSION_PATTERNS,
-        )
-        from core.input_parser import parse, is_classifiable_target
-        from core.config import get_config
 
-        # 1. Conversational negative pattern check
-        for pat in CONVERSATIONAL_INVESTIGATION_PATTERNS:
-            if pat.search(raw_text):
-                return {"handled": False, "action": "ignored", "reason": "conversational_negative"}
 
-        # 2. General exclusion pattern check
-        for pat in EXCLUSION_PATTERNS:
-            if pat.search(raw_text):
-                return {"handled": False, "action": "ignored", "reason": "general_exclusion"}
-
-        cleaned_text = normalize_sentence(raw_text)
-        inv = extract_investigation_intent(cleaned_text, raw_text=raw_text)
-
-        sal = "Sir"
-        if hasattr(self, "_voice") and self._voice and hasattr(self._voice, "memory"):
-            try:
-                sal = self._voice.memory.get_salutation() or "Sir"
-            except Exception:
-                pass
-
-        always_confirm = bool(get_config("ALWAYS_CONFIRM_INVESTIGATIONS", False))
-        is_voice = (source == "voice")
-
-        # 3. Voice Safety Net (Amendment 4):
-        # If an investigation verb from the documented list appears anywhere in a voice-origin
-        # sentence, the gate must open the brief modal with the best-effort target and never fall through.
-        has_voice_inv_verb = False
-        matched_verb = ""
-        if is_voice:
-            raw_lower = raw_text.lower()
-            sorted_phrases = sorted(INVESTIGATION_PHRASES, key=len, reverse=True)
-            for phrase in sorted_phrases:
-                if re.search(r'\b' + re.escape(phrase) + r'\b', raw_lower):
-                    has_voice_inv_verb = True
-                    matched_verb = phrase
-                    break
-
-        if inv is not None:
-            target_str = inv["target"]
-            is_explicit = inv["is_explicit"]
-            matched_phrase = inv["matched_phrase"]
-            matched_rule = f"investigation:{matched_phrase}"
-        elif has_voice_inv_verb:
-            raw_lower = raw_text.lower()
-            m = re.search(r'\b' + re.escape(matched_verb) + r'\b', raw_lower)
-            raw_after = raw_text[m.end():].strip() if m else ""
-            target_str = _clean_target_str(raw_after) or raw_after
-            is_explicit = False
-            matched_phrase = matched_verb
-            matched_rule = f"investigation:{matched_phrase}"
-        elif via in ("api_investigate", "direct_target", "skill", "cognitive", "context_manager", "intent_classifier"):
-            target_str = _clean_target_str(raw_text)
-            is_explicit = True
-            matched_rule = f"investigation:{via}"
-        else:
-            # Not an investigation intent
-            return {"handled": False, "action": "ignored", "reason": "not_an_investigation"}
-
-        is_classifiable = bool(target_str and is_classifiable_target(target_str))
-        nl_markers = bool(re.search(r'\b(?:this|that|him|her|them|someone|who|check|please|actually|need\s+you\s+to|want\s+you\s+to|dig\s+into|look\s+into|run\s+osint|find\s+out|user\s+called|guy\s+named)\b', raw_text, re.IGNORECASE))
-        is_natural = (not is_explicit) or nl_markers or (len(raw_text.split()) > 3 and not raw_text.lower().startswith("investigate "))
-
-        # Target classification & sanitization
-        resolved_type = target_type or "username"
-        sanitized_target = target_str
-        if target_str and is_classifiable:
-            parsed = parse(target_str)
-            if parsed.target_type not in ("username", "name"):
-                sanitized_target = parsed.value
-            resolved_type = parsed.target_type
-
-        # Check if typed input is completely empty of any target
-        if not is_voice and not target_str and is_explicit:
-            clarification_msg = f"Which target username, email, domain, or IP shall we investigate, {sal}?"
-            log_intent_decision(cleaned_text or raw_text, matched_rule, "clarification")
-            self._emit("jarvis_stream_chunk", {"chunk": clarification_msg})
-            self._emit("jarvis_answer", {"text": clarification_msg, "mode": "advisor"})
-            self._speak_and_suppress_echo(clarification_msg)
-            self._start_follow_up_window()
-            self._emit("show_thinking", {"state": False})
-            return {"handled": True, "action": "clarify", "target": "", "message": clarification_msg}
-
-        should_open_brief = (
-            is_voice
-            or is_natural
-            or always_confirm
-            or (not is_classifiable)
-            or (not target_str)
-        )
-
-        if should_open_brief:
-            outcome = "brief_modal"
-            log_intent_decision(cleaned_text or raw_text, matched_rule, outcome)
-            session_res = self.create_staging_session()
-            session_id = session_res.get("session_id", "")
-            from core.voice_variants import suggest_identifier_variants
-            suggestions = []
-            if target_str:
-                suggestions = suggest_identifier_variants(target_str, resolved_type)
-            if not suggestions and is_voice and raw_text:
-                suggestions = suggest_identifier_variants(raw_text, resolved_type)
-
-            brief_payload = {
-                "target": sanitized_target or target_str,
-                "target_type": resolved_type,
-                "transcript": raw_text if is_voice else "",
-                "heard": raw_text,
-                "best_guess": sanitized_target or target_str,
-                "suggestions": suggestions,
-                "source": source,
-                "session_id": session_id,
-                "narrative": raw_text if (is_natural and len(raw_text.split()) > 4) else "",
-            }
-            if extra_data:
-                brief_payload.update(extra_data)
-            self._emit("open_investigation_brief", brief_payload)
-            self._emit("show_thinking", {"state": False})
-            return {"handled": True, "action": "brief_modal", "target": sanitized_target or target_str, "payload": brief_payload}
-        else:
-            outcome = "immediate_run"
-            log_intent_decision(cleaned_text or raw_text, matched_rule, outcome)
-            start_res = self.start_investigation(
-                target=sanitized_target or target_str,
-                brief=brief,
-                switch_to_cold_room=True
-            )
-            return {"handled": True, "action": "started", "target": sanitized_target or target_str, "start_result": start_res}
-
-    def start_investigation(
-        self,
-        target: str,
-        brief: Optional[CaseBrief] = None,
-        task_id: Optional[str] = None,
-        switch_to_cold_room: bool = True,
-        target_obj: Optional[Any] = None,
-    ) -> Dict[str, Any]:
-        """
-        The single designated start function for all OSINT investigations.
-        Creates the task, manages Cold Room navigation according to configuration
-        and switch_to_cold_room flag, and launches _run_stalk.
-        """
-        target_str = str(target or "").strip()
-        from core.config import get_config
-        auto_open = bool(get_config("AUTO_OPEN_COLD_ROOM", True))
-        should_glide = auto_open and bool(switch_to_cold_room)
-
-        # Amendment B: If an investigation for this target is already running, attach to it.
-        is_running = bool(getattr(self, "_stalk_task", None) and not self._stalk_task.done())
-        curr_primary = getattr(self, "_active_target", None) or (getattr(self._target, "primary", None) if getattr(self, "_target", None) else None)
-        if is_running and curr_primary and curr_primary.strip().lower() == target_str.strip().lower():
-            case_title = (
-                getattr(self._target, "case_title", None)
-                or (getattr(brief, "case_title", None) if brief else None)
-                or target_str
-            )
-            attach_msg = f"Re-attached to ongoing investigation for **{case_title}**."
-            self._emit("jarvis_answer", {
-                "text": attach_msg,
-                "mode": "investigation",
-                "is_investigation_message": True
-            })
-            if should_glide:
-                self._emit("glide_to_coldroom", {})
-            return {
-                "handled": True,
-                "action": "attached",
-                "target": target_str,
-                "task_id": getattr(self, "_active_investigation_task_id", None),
-                "cold_room_navigated": should_glide,
-            }
-
-        if target_obj is not None:
-            self._target = target_obj
-        elif not getattr(self, "_target", None) or getattr(self._target, "primary", None) != target_str:
-            try:
-                from core.target_model import Target
-                from core.input_parser import parse
-                parsed = parse(target_str)
-                self._target = Target(primary=parsed.value or target_str, target_type=parsed.target_type or "username")
-                self._target.save()
-            except Exception as ex:
-                print(f"[desktop] Warning initializing Target for {target_str}: {ex}")
-
-        if not task_id:
-            try:
-                from core.task_manager import get_task_manager
-                from core.task import TaskType
-                tm = get_task_manager()
-                task_inst = tm.create_task(
-                    type_=TaskType.OSINT_INVESTIGATE.value,
-                    title=f"OSINT: {target_str}",
-                    data={"target": target_str}
-                )
-                task_id = task_inst.task_id
-            except Exception as ex:
-                print(f"[desktop] Warning creating OSINT task: {ex}")
-
-        case_title = (
-            getattr(self._target, "case_title", None)
-            or (getattr(brief, "case_title", None) if brief else None)
-            or target_str
-        )
-        self._active_target = target_str
-        self._active_investigation_task_id = task_id
-
-        # Emit immediate investigation_started event so Cold Room immediately reflects case title & progress
-        self._emit("investigation_started", {
-            "target": target_str,
-            "case_title": case_title,
-            "task_id": task_id,
-            "state": "Starting",
-            "auto_open_cold_room": should_glide,
-            "timestamp": time.time(),
-        })
-
-        self._emit("scan_status", {
-            "message": f"Autonomous OSINT reconnaissance initiated — Target: {target_str}",
-            "target": target_str,
-            "case_title": case_title,
-            "is_investigation": True,
-            "reset_auto_nav": True,
-            "auto_open_cold_room": should_glide,
-        })
-        if should_glide:
-            self._emit("glide_to_coldroom", {})
-
-        # Clear thinking indicator on chat handoff per Amendment A
-        self._emit("show_thinking", {"state": False})
-
-        threading.Thread(
-            target=self._run_stalk,
-            args=(target_str, brief, task_id),
-            daemon=True
-        ).start()
-
-        return {
-            "handled": True,
-            "action": "started",
-            "target": target_str,
-            "case_title": case_title,
-            "task_id": task_id,
-            "cold_room_navigated": should_glide,
-        }
-
-    def investigate(self, target: str):
-        print(f"\n[desktop] Starting investigation: {target}")
-        self._memory.add("user", f"investigate {target}")
-        return self.request_investigation(target, source="typed", via="api_investigate")
-
-    stalk = investigate
-
-    def smart_investigate(self, text: str):
-        self.process_input(text)
-
-    smart_stalk = smart_investigate
 
     def ask(self, question: str):
         self.process_input(question)
 
-    def create_staging_session(self) -> Dict[str, Any]:
-        from core.target_model import CASES_DIR
-        staging_base = CASES_DIR / ".staging"
-        staging_base.mkdir(parents=True, exist_ok=True)
 
-        existing = [p for p in staging_base.iterdir() if p.is_dir() and _SESSION_ID_REGEX.match(p.name)]
-        if len(existing) >= 5:
-            cleanup_stale_staging_folders()
-            existing = [p for p in staging_base.iterdir() if p.is_dir() and _SESSION_ID_REGEX.match(p.name)]
-            if len(existing) >= 5:
-                return {
-                    "success": False,
-                    "error": "Maximum concurrent staging sessions (5) reached. Please complete or cancel existing sessions."
-                }
 
-        session_id = secrets.token_hex(16)
-        session_dir = staging_base / session_id
-        session_dir.mkdir(parents=True, exist_ok=True)
-        return {"success": True, "session_id": session_id}
 
-    def cancel_staging_session(self, session_id: str) -> Dict[str, Any]:
-        from core.target_model import CASES_DIR
-        if not session_id or not _SESSION_ID_REGEX.match(session_id):
-            return {"success": False, "error": "Invalid session_id"}
-        session_dir = CASES_DIR / ".staging" / session_id
-        if session_dir.exists():
-            shutil.rmtree(session_dir, ignore_errors=True)
-        return {"success": True}
 
-    def open_investigation_brief(self, target_data: Optional[Dict[str, Any]] = None):
-        target_data = dict(target_data or {})
-        session_res = self.create_staging_session()
-        target_data["session_id"] = session_res.get("session_id", "")
-        if target_data.get("source") == "voice" and "suggestions" not in target_data:
-            from core.voice_variants import suggest_identifier_variants
-            heard = target_data.get("heard") or target_data.get("transcript") or ""
-            target_str = target_data.get("target") or target_data.get("best_guess") or heard
-            target_type = target_data.get("target_type") or "username"
-            sugg = suggest_identifier_variants(heard, target_type) if heard else []
-            if not sugg and target_str:
-                sugg = suggest_identifier_variants(target_str, target_type)
-            target_data["suggestions"] = sugg
-            if "best_guess" not in target_data:
-                target_data["best_guess"] = target_data.get("target", "")
-            if "heard" not in target_data:
-                target_data["heard"] = target_data.get("transcript") or ""
-        self._emit("open_investigation_brief", target_data)
 
-    def suggest_variants(self, text: str, id_type: str = "username") -> List[Dict[str, str]]:
-        """
-        Returns at most 8 deterministic suggestion variants for an identifier.
-        Enforces a length limit (120 chars) on input.
-        """
-        if not isinstance(text, str) or len(text) > 120:
-            return []
-        from core.voice_variants import suggest_identifier_variants
-        return suggest_identifier_variants(text, id_type)
-
-    def load_case(self, target: str):
-        self.resume(target)
-
-    def start_brief_investigation(self, brief_data: Dict[str, Any]) -> Dict[str, Any]:
-        from core.target_model import CASES_DIR, Target
-        from core.input_parser import parse_brief_identifiers
-        from core.case_brief import CaseBrief, parse_brief_with_slm
-
-        session_id = (brief_data.get("session_id") or "").strip()
-        case_title = (brief_data.get("case_title") or "").strip()
-        raw_identifiers = brief_data.get("identifiers") or []
-        narrative = (brief_data.get("narrative") or "").strip()
-        location_hints = (brief_data.get("location_hints") or "").strip()
-        time_frame = (brief_data.get("time_frame") or "").strip()
-        custom_slug = (brief_data.get("custom_slug") or "").strip() or None
-        open_existing = bool(brief_data.get("open_existing", False))
-        switch_to_cold_room = bool(brief_data.get("switch_to_cold_room", True))
-
-        # 1. Validate identifiers
-        try:
-            validated_identifiers = parse_brief_identifiers(raw_identifiers)
-        except Exception as ex:
-            return {"success": False, "error": str(ex)}
-
-        primary_item = next((i for i in validated_identifiers if i.get("primary")), validated_identifiers[0])
-        primary_val = primary_item["value"]
-        primary_type = primary_item["type"]
-
-        # 2. Determine target slug
-        if custom_slug:
-            slug = re.sub(r'[^a-zA-Z0-9_\-\.]', '_', custom_slug).strip('._-')
-        else:
-            slug = re.sub(r'[^a-zA-Z0-9_\-\.]', '_', primary_val).strip('._-')
-        slug = slug or "unnamed_target"
-
-        # 3. Check collision
-        exists, existing_summary = check_case_slug_exists(slug)
-        if exists and not open_existing:
-            return {
-                "success": False,
-                "conflict": True,
-                "error": "Case already exists",
-                "slug": slug,
-                "existing_case": existing_summary,
-                "suggested_slug": get_next_available_slug(slug),
-                "message": f"Case '{slug}' already exists on disk."
-            }
-
-        # 4. If open_existing requested
-        if open_existing:
-            try:
-                target = Target.load(slug)
-                self._target = target
-                self._emit("case_loaded", target.to_dict())
-                if switch_to_cold_room:
-                    self._emit("glide_to_coldroom", {})
-                return {"success": True, "action": "opened", "slug": slug}
-            except Exception as ex:
-                return {"success": False, "error": f"Failed to open existing case: {ex}"}
-
-        # 5. Create new case folder & commit staging images
-        case_dir = CASES_DIR / slug
-        case_dir.mkdir(parents=True, exist_ok=True)
-        uploads_dir = case_dir / "uploads"
-        uploads_dir.mkdir(parents=True, exist_ok=True)
-
-        moved_images = []
-        if session_id and _SESSION_ID_REGEX.match(session_id):
-            staging_dir = CASES_DIR / ".staging" / session_id
-            if staging_dir.exists() and staging_dir.is_dir():
-                for p in sorted(staging_dir.iterdir()):
-                    if p.is_file() and not p.name.startswith('.'):
-                        dest = uploads_dir / p.name
-                        shutil.move(str(p), str(dest))
-                        moved_images.append(str(dest))
-                shutil.rmtree(staging_dir, ignore_errors=True)
-
-        # 6. Extract and ground hints from narrative
-        grounded_hints = {}
-        if narrative:
-            try:
-                raw_brief = parse_brief_with_slm(narrative)
-                grounded_hints = ground_extracted_hints(raw_brief.hints, narrative, validated_identifiers)
-            except Exception as ex:
-                print(f"[desktop] Brief extraction notice: {ex}")
-                grounded_hints = {}
-
-        # 7. Create and persist Target
-        target = Target(
-            primary=primary_val,
-            target_type=primary_type,
-            case_title=case_title or None,
-            custom_slug=slug if slug != primary_val else None
-        )
-        target.brief = {
-            "narrative": narrative,
-            "location_hints": location_hints,
-            "time_frame": time_frame,
-            "identifiers": validated_identifiers,
-            "images": moved_images,
-            "hints": grounded_hints,
-        }
-        target.save()
-        self._target = target
-
-        # 8. Dispatch investigation pipeline via single start function
-        brief_obj = CaseBrief(raw_text=narrative, hints=grounded_hints) if narrative or grounded_hints else None
-        self.start_investigation(
-            target=primary_val,
-            brief=brief_obj,
-            switch_to_cold_room=switch_to_cold_room,
-            target_obj=target
-        )
-
-        return {"success": True, "slug": slug}
 
     def _on_command_debrief(self, cmd: str, res: dict, task_id: str):
         """Dispatches an asynchronous closed-loop spoken debrief when a standalone terminal command completes."""
@@ -2903,38 +2288,6 @@ class JarvisAPI:
         print(f"[desktop] Closed-loop aggregated command debrief triggered ({len(items)} commands)")
         self._run_ask(debrief_prompt)
 
-    def false_positive(self, platform: str, context: str = "general"):
-        """Record a false-positive lesson from the desktop UI."""
-        if not platform and self._last_entity:
-            platform = self._last_entity.platform
-
-        if not platform:
-            self._emit("error", {"message": "Which platform? Tell me what I got wrong."})
-            return
-
-        trigger = f"{platform} username profile claimed to exist but was a false positive"
-        lesson = f"{platform} gives false positives — lower confidence for future hits on this platform"
-
-        success = self._lessons_store.add_lesson(
-            trigger=trigger,
-            lesson=lesson,
-            platform=platform,
-            context=context,
-        )
-
-        if success:
-            self._emit("jarvis_answer", {
-                "text": f"Lesson learned about {platform}. I won't make that mistake again.",
-                "rate_limited": False,
-                "mode": "investigation" if self._target else "advisor",
-            })
-        else:
-            self._emit("jarvis_answer", {
-                "text": "I can't store lessons right now — memory modules aren't installed.",
-                "rate_limited": False,
-                "mode": "advisor",
-            })
-
     @staticmethod
     def _is_placeholder(val):
         """Check if a config value is a placeholder like YOUR_..._HERE."""
@@ -2984,19 +2337,11 @@ class JarvisAPI:
                     "nasa_firms_key": clean("nasa_firms_key") or os.environ.get("NASA_FIRMS_MAP_KEY", "") or os.environ.get("FIRMS_MAP_KEY", ""),
                     "groq_api_key": clean("groq_api_key") or os.environ.get("GROQ_API_KEY", ""),
                     "carto_api_key": clean("carto_api_key") or os.environ.get("CARTO_API_KEY", "") or os.environ.get("CARTO_KEY", ""),
-                    "aisstream_api_key": clean("aisstream_api_key") or os.environ.get("AISSTREAM_API_KEY", ""),
-                    "youtube_api_key": clean("youtube_api_key") or os.environ.get("YOUTUBE_API_KEY", "") or os.environ.get("GOOGLE_API_KEY", ""),
-                    "github_token": clean("github_token") or os.environ.get("GITHUB_TOKEN", ""),
-                    "rapidapi_key": clean("rapidapi_key") or os.environ.get("RAPIDAPI_KEY", ""),
-                    "opensky_client_id": clean("opensky_client_id") or os.environ.get("OPENSKY_CLIENT_ID", "") or os.environ.get("OPENSKY_USERNAME", ""),
-                    "opensky_client_secret": clean("opensky_client_secret") or os.environ.get("OPENSKY_CLIENT_SECRET", "") or os.environ.get("OPENSKY_PASSWORD", ""),
                     "hass_url": config.get("hass_url", "") or os.environ.get("HASS_URL", ""),
                     "hass_token": clean("hass_token") or os.environ.get("HASS_TOKEN", ""),
                     "google_oauth_client_id": clean("google_oauth_client_id"),
                     "google_oauth_client_secret": clean("google_oauth_client_secret"),
                     "operator_salutation": cur_sal,
-                    "tools": config.get("tools", {}),
-                    "auto_open_cold_room": bool(config.get("ui", {}).get("auto_open_cold_room", config.get("auto_open_cold_room", True))),
                 }
         except Exception as e:
             print(f"[desktop] Error loading config: {e}")
@@ -3069,135 +2414,10 @@ class JarvisAPI:
             return self._voice.skills.hud_engine.cache.clear()
         return "Cache cleared."
 
-    def get_knowledge_graph_data(self, max_nodes: int = 1500) -> dict:
-        """Fetch unified 3D knowledge graph dataset with progressive LOD clustering."""
-        try:
-            from core.knowledge_graph import KnowledgeGraphAdapter
-            adapter = KnowledgeGraphAdapter()
-            return adapter.get_graph_data(max_nodes=max_nodes)
-        except Exception as e:
-            print(f"[desktop] Knowledge graph fetch error: {e}")
-            return {"nodes": [], "links": [], "total_raw_nodes": 0, "display_nodes": 0, "error": str(e)}
 
-    def get_adsb_flights(self, feed: str = "mil", demo_mode: bool = False) -> dict:
-        """Fetch real-time ADS-B flight radar contacts via Python backend to eliminate browser CORS blocks.
-        Supports:
-          - 'mil': Military registered aircraft (/v2/mil)
-          - 'pia': Privacy ICAO Address aircraft (/v2/pia)
-          - 'ladd': FAA Limiting Aircraft Data Displayed (/v2/ladd)
-          - 'emergency': Squawk 7700 general emergencies (/v2/sqk/7700)
-          - 'all': Unified multi-category reconnaissance aggregating mil, pia, ladd & emergency
-        """
-        feed_type = (feed or "mil").strip().lower()
 
-        def _fetch_endpoint(ep_path: str, cat_tag: str) -> list:
-            urls = [
-                f"https://api.airplanes.live/v2/{ep_path}",
-                f"https://api.adsb.lol/v2/{ep_path}",
-            ]
-            for u in urls:
-                try:
-                    req = urllib.request.Request(
-                        u,
-                        headers={
-                            "User-Agent": "JARVIS-Airspace-Radar/2.0 (Tactical God's Eye)",
-                            "Accept": "application/json",
-                        }
-                    )
-                    with urllib.request.urlopen(req, timeout=5) as resp:
-                        if resp.status == 200:
-                            data = json.loads(resp.read().decode("utf-8"))
-                            contacts = data.get("ac") or []
-                            if contacts:
-                                for c in contacts:
-                                    if "feed_category" not in c:
-                                        c["feed_category"] = cat_tag
-                                return contacts
-                except Exception:
-                    continue
-            return []
 
-        all_ac = []
-        if feed_type == "all":
-            endpoints = [("mil", "mil"), ("pia", "pia"), ("ladd", "ladd"), ("sqk/7700", "emergency")]
-            for ep, cat in endpoints:
-                res = _fetch_endpoint(ep, cat)
-                if res:
-                    all_ac.extend(res)
-        elif feed_type in ("pia", "ladd"):
-            all_ac = _fetch_endpoint(feed_type, feed_type)
-        elif feed_type in ("emergency", "7700", "sqk"):
-            all_ac = _fetch_endpoint("sqk/7700", "emergency")
-        else:
-            all_ac = _fetch_endpoint("mil", "mil")
 
-        if all_ac:
-            seen = set()
-            unique_ac = []
-            for ac in all_ac:
-                h = ac.get("hex")
-                if h and h in seen:
-                    continue
-                if h:
-                    seen.add(h)
-                unique_ac.append(ac)
-            return {"ac": unique_ac}
-
-        # Offline contingency fixtures per feed type (only allowed in demo mode)
-        if not demo_mode:
-            return {"ac": [], "status": "OFFLINE", "message": "OFFLINE - no live data"}
-        try:
-            from modules.flight_intel import (
-                OFFLINE_ALL_FIXTURES,
-                OFFLINE_MIL_FIXTURES,
-                OFFLINE_PIA_FIXTURES,
-                OFFLINE_LADD_FIXTURES,
-                OFFLINE_EMERGENCY_FIXTURES,
-            )
-            raw = []
-            if feed_type == "all":
-                raw = OFFLINE_ALL_FIXTURES
-            elif feed_type == "pia":
-                raw = OFFLINE_PIA_FIXTURES
-            elif feed_type == "ladd":
-                raw = OFFLINE_LADD_FIXTURES
-            elif feed_type in ("emergency", "7700", "sqk"):
-                raw = OFFLINE_EMERGENCY_FIXTURES
-            else:
-                raw = OFFLINE_MIL_FIXTURES
-            simulated_ac = [dict(ac, simulated=True, badge="SIMULATED", flight=f"[SIMULATED] {ac.get('flight', '')}") for ac in raw]
-            return {"ac": simulated_ac, "status": "SIMULATED"}
-        except Exception:
-            return {"ac": [], "status": "OFFLINE", "message": "OFFLINE - no live data"}
-
-    def search_flights(self, query: str) -> list:
-        """Search active flights by callsign, flight number, airline, registration or hex."""
-        try:
-            from modules.flight_intel import search_flights
-            return search_flights(query)
-        except Exception as e:
-            logger.error(f"[desktop] search_flights error: {e}")
-            return []
-
-    def get_flight_trail(self, hex_code: str = "", callsign: str = "") -> dict:
-        """Retrieve recent trail positions for aircraft across restarts."""
-        try:
-            from modules.flight_intel import get_flight_trail_store
-            store = get_flight_trail_store()
-            trail = store.get_trail(hex_code) or (store.get_trail(callsign) if callsign else [])
-            return {"trail": trail}
-        except Exception as e:
-            logger.error(f"[desktop] get_flight_trail error: {e}")
-            return {"trail": []}
-
-    def get_flight_history(self, hex_code: str = "") -> dict:
-        """Retrieve past flights for aircraft via OpenSky."""
-        try:
-            from modules.flight_intel import get_flight_history
-            return get_flight_history(hex_code)
-        except Exception as e:
-            logger.error(f"[desktop] get_flight_history error: {e}")
-            return {"status": "history unavailable", "available": False, "flights": []}
 
     def get_system_diagnostics(self) -> dict:
         """Collect live process RSS & CPU for Python app, WebKit processes, Ollama, Whisper status, and Ollama loaded models."""
@@ -3342,23 +2562,6 @@ class JarvisAPI:
 
         return diag
 
-    def get_vessels(self, bounds=None, lat=None, lon=None, radius_km=None, type=None, limit=60, demo_mode=False) -> dict:
-        """Fetch AIS maritime vessels filtered by camera viewport or coordinates."""
-        try:
-            from modules.maritime_intel import get_maritime_client
-            client = get_maritime_client()
-            return client.get_vessels_in_area(
-                lat=float(lat) if lat is not None else None,
-                lon=float(lon) if lon is not None else None,
-                radius_km=float(radius_km) if radius_km is not None else None,
-                bounds=bounds,
-                vessel_type=type,
-                limit=int(limit or 60),
-                demo_mode=bool(demo_mode)
-            )
-        except Exception as e:
-            logger.error(f"[desktop] get_vessels error: {e}")
-            return {"vessels": [], "total": 0, "error": str(e)}
 
     def sync_active_viewport(self, lat: float, lon: float, alt_km: float = 0.0) -> dict:
         """Synchronize Cesium 3D camera position so JARVIS knows what location operator is viewing."""
@@ -3370,144 +2573,20 @@ class JarvisAPI:
         except Exception as e:
             return {"status": "error", "error": str(e)}
 
-    def get_ground_intel(self, location=None, lat=None, lon=None, radius_km=35.0, limit=40) -> dict:
-        """Fetch georeferenced open-source photos, videos, and YouTube clips for a city or coordinates."""
-        try:
-            from modules.ground_intel import get_ground_intel_client
-            client = get_ground_intel_client()
-            loc_str = str(location or "").strip()
-            # If location is generic, fall back to active camera coordinates
-            if not loc_str or loc_str.lower() in ("current", "here", "this place", "this area", "viewing right now", "now", "none", "unknown"):
-                if lat is None and getattr(self, '_active_geo_lat', None) is not None:
-                    lat = self._active_geo_lat
-                if lon is None and getattr(self, '_active_geo_lon', None) is not None:
-                    lon = self._active_geo_lon
-                loc_str = getattr(self, '_active_geo_label', None) or (f"{lat:.4f},{lon:.4f}" if lat is not None else None)
-            return client.get_ground_media_in_area(
-                lat=float(lat) if lat is not None else None,
-                lon=float(lon) if lon is not None else None,
-                radius_km=float(radius_km or 35.0),
-                location=loc_str,
-                limit=int(limit or 40)
-            )
-        except Exception as e:
-            logger.error(f"[desktop] get_ground_intel error: {e}")
-            return {"location": location or "Unknown", "media_points": [], "total": 0, "error": str(e)}
 
 
     # ── OSIRIS Global Intelligence Platform API Methods ─────────
 
-    def get_osiris_stats(self) -> dict:
-        """Fetch real-time aggregate statistics from OSIRIS."""
-        try:
-            from modules.osiris_intel import get_osiris_client
-            return get_osiris_client().get_stats()
-        except Exception as e:
-            print(f"[desktop] OSIRIS stats notice: {e}")
-            return {}
 
 
-    def get_osiris_flights(self, military_only: bool = False, bounds: dict = None, category: str = "", limit: int = None) -> dict:
-        """Query real-time ADS-B aircraft with military and GPS jamming separation."""
-        try:
-            from modules.osiris_intel import get_osiris_client
-            return get_osiris_client().get_flights(military_only=military_only, bounds=bounds, category=category, limit=limit)
-        except Exception as e:
-            print(f"[desktop] OSIRIS flights notice: {e}")
-            return {"total": 0, "military": [], "commercial": [], "private": [], "gps_jamming": []}
-
-    def get_osiris_satellites(self, query: str = "", category: str = "", limit: int = 50, bounds: dict = None) -> list:
-        """Query 18,800+ tracked satellites with TLE positions from OSIRIS."""
-        try:
-            from modules.osiris_intel import get_osiris_client
-            return get_osiris_client().get_satellites(query=query, category=category, limit=limit, bounds=bounds)
-        except Exception as e:
-            print(f"[desktop] OSIRIS satellites notice: {e}")
-            return []
-
-    def get_osiris_conflicts(self, bounds: dict = None, severity: str = "", limit: int = None) -> dict:
-        """Query active warzones and frontline data from OSIRIS."""
-        try:
-            from modules.osiris_intel import get_osiris_client
-            return get_osiris_client().get_conflicts(bounds=bounds, severity=severity, limit=limit)
-        except Exception as e:
-            print(f"[desktop] OSIRIS conflicts notice: {e}")
-            return {"totalZones": 0, "activeWarzones": 0, "zones": []}
-
-    def get_active_satellites(self, category: str = "", limit: int = 1500, bounds: dict = None) -> dict:
-        """Native CesiumJS bridge: Ingest tracked orbital assets by category.
-        Categories: 'iss', 'tiangong', 'gps', 'starlink', 'recon', 'all'.
-        Degrades gracefully with explicit UI states (ok, zero_results, capped, upstream_error).
-        """
-        try:
-            from modules.osiris_intel import get_osiris_client
-            return get_osiris_client().get_satellites(category=category, limit=limit, bounds=bounds, return_meta=True)
-        except Exception as e:
-            return {
-                "status": "error",
-                "error": str(e),
-                "count": 0,
-                "total_matched": 0,
-                "capped": False,
-                "limit": limit,
-                "satellites": [],
-                "debrief": f"Satellite bridge error: {e}",
-                "category": category,
-                "bounds": bounds,
-            }
-
-    def get_active_conflicts(self, bounds: Optional[dict] = None, severity: str = "") -> dict:
-        """Native CesiumJS bridge: Ingest active warzones, live frontlines, and tactical events.
-        Degrades gracefully with explicit UI states (ok, zero_results, capped, upstream_error).
-        """
-        try:
-            from modules.osiris_intel import get_osiris_client
-            return get_osiris_client().get_conflicts(bounds=bounds, severity=severity, return_meta=True)
-        except Exception as e:
-            return {
-                "status": "error",
-                "error": str(e),
-                "totalZones": 0,
-                "activeWarzones": 0,
-                "zones": [],
-                "liveEvents": [],
-                "capped": False,
-                "debrief": f"Conflict bridge error: {e}",
-                "bounds": bounds,
-            }
 
 
-    def get_osiris_route(self, from_loc: str, to_loc: str, mode: str = "auto") -> dict:
-        """Query Valhalla/OSRM turn-by-turn routing from OSIRIS."""
-        try:
-            c1 = self.resolve_coords(from_loc)
-            c2 = self.resolve_coords(to_loc)
-            if c1 and c2:
-                from modules.osiris_intel import get_osiris_client
-                route = get_osiris_client().get_turn_by_turn_route(c1[0], c1[1], c2[0], c2[1], mode=mode)
-                return {"success": True, "route": route, "from_coords": c1, "to_coords": c2}
-            return {"success": False, "error": "Could not resolve locations"}
-        except Exception as e:
-            print(f"[desktop] OSIRIS route notice: {e}")
-            return {"success": False, "error": str(e)}
 
-    def get_osiris_recon(self, target: str) -> dict:
-        """Query OSINT cyber intelligence from OSIRIS."""
-        try:
-            from modules.osiris_intel import get_osiris_client
-            return get_osiris_client().get_cyber_recon(target)
-        except Exception as e:
-            print(f"[desktop] OSIRIS recon notice: {e}")
-            return {"target": target}
 
-    def get_osiris_news(self) -> list:
-        """Query 24/7 global SIGINT broadcast streams."""
-        try:
-            from modules.osiris_intel import get_osiris_client
-            return get_osiris_client().get_live_news()
-        except Exception as e:
-            print(f"[desktop] OSIRIS news notice: {e}")
-            return []
+
+
+
+
 
 
     def get_firms_hotspots(self) -> dict:
@@ -3793,12 +2872,6 @@ class JarvisAPI:
                 "nasa_firms_key": "nasa_firms_key",
                 "groq_api_key": "groq_api_key",
                 "carto_api_key": "carto_api_key",
-                "aisstream_api_key": "aisstream_api_key",
-                "youtube_api_key": "youtube_api_key",
-                "github_token": "github_token",
-                "rapidapi_key": "rapidapi_key",
-                "opensky_client_id": "opensky_client_id",
-                "opensky_client_secret": "opensky_client_secret",
                 "hass_url": "hass_url",
                 "hass_token": "hass_token",
                 "google_oauth_client_id": "google_oauth_client_id",
@@ -3812,10 +2885,6 @@ class JarvisAPI:
                     else:
                         existing[yaml_key] = val
 
-            if "tools" in cfg and isinstance(cfg["tools"], dict):
-                existing.setdefault("tools", {})
-                existing["tools"].update(cfg["tools"])
-
             with open(CONFIG_PATH, "w") as f:
                 yaml.dump(existing, f, default_flow_style=False, sort_keys=False)
 
@@ -3828,12 +2897,6 @@ class JarvisAPI:
                 "nvidia_api_key": ["NVIDIA_API_KEY"],
                 "fish_audio_api_key": ["FISH_AUDIO_API_KEY"],
                 "carto_api_key": ["CARTO_API_KEY", "CARTO_KEY"],
-                "aisstream_api_key": ["AISSTREAM_API_KEY"],
-                "youtube_api_key": ["YOUTUBE_API_KEY", "GOOGLE_API_KEY"],
-                "github_token": ["GITHUB_TOKEN"],
-                "rapidapi_key": ["RAPIDAPI_KEY"],
-                "opensky_client_id": ["OPENSKY_CLIENT_ID", "OPENSKY_USERNAME"],
-                "opensky_client_secret": ["OPENSKY_CLIENT_SECRET", "OPENSKY_PASSWORD"],
                 "hass_url": ["HASS_URL"],
                 "hass_token": ["HASS_TOKEN"],
             }
@@ -3865,12 +2928,6 @@ class JarvisAPI:
                     "NVIDIA_MODEL": cfg.get("nvidia_model"),
                     "FISH_AUDIO_API_KEY": cfg.get("fish_audio_api_key"),
                     "CARTO_API_KEY": cfg.get("carto_api_key"),
-                    "AISSTREAM_API_KEY": cfg.get("aisstream_api_key"),
-                    "YOUTUBE_API_KEY": cfg.get("youtube_api_key"),
-                    "GITHUB_TOKEN": cfg.get("github_token"),
-                    "RAPIDAPI_KEY": cfg.get("rapidapi_key"),
-                    "OPENSKY_CLIENT_ID": cfg.get("opensky_client_id"),
-                    "OPENSKY_CLIENT_SECRET": cfg.get("opensky_client_secret"),
                     "HASS_URL": cfg.get("hass_url"),
                     "HASS_TOKEN": cfg.get("hass_token"),
                 }
@@ -3991,34 +3048,6 @@ class JarvisAPI:
             print(f"[desktop] Google OAuth disconnect error: {type(e).__name__}")
             return {"status": "error", "message": f"Disconnect failed ({type(e).__name__})."}
 
-    def get_evidence_list(self) -> list:
-        """Return list of captured evidence screenshot items for the active case."""
-        if not self._target:
-            return []
-        evidence_items = []
-        try:
-            from core.target_model import CASES_DIR
-            case_slug = getattr(self._target, "case_slug", self._target.primary.replace("@", "_").replace(".", "_"))
-            candidate_dirs = [
-                CASES_DIR / case_slug / "evidence",
-                Path.home() / ".jarvis" / "cases" / case_slug / "evidence",
-                Path.home() / ".joe" / "cases" / case_slug / "evidence",
-            ]
-            seen = set()
-            for evidence_dir in candidate_dirs:
-                if evidence_dir.exists():
-                    for p in sorted(evidence_dir.glob("*.png")):
-                        if p.name not in seen:
-                            seen.add(p.name)
-                            evidence_items.append({
-                                "filename": p.name,
-                                "path": f"/cases/{case_slug}/evidence/{p.name}",
-                                "local_path": str(p),
-                                "time": time.ctime(p.stat().st_mtime)
-                            })
-        except Exception as e:
-            print(f"[desktop] Error listing evidence: {e}")
-        return evidence_items
 
     def get_model_info(self):
         model = self._voice.slm_model
@@ -4026,116 +3055,9 @@ class JarvisAPI:
         nvidia_available = getattr(self._voice, 'nvidia_available', False)
         self._emit("model_info", {"model": model, "using_gemini": using_gemini, "nvidia_available": nvidia_available})
 
-    def resume(self, target: str):
-        try:
-            self._target = Target.load(target)
-            self._emit("resumed", self._target.to_dict())
-        except FileNotFoundError:
-            self._emit("error", {"message": f"No case found for: {target}"})
 
-    def list_cases(self):
-        from core.target_model import CASES_DIR
-        cases = []
-        for p in CASES_DIR.glob("*/case.json"):
-            try:
-                data = json.loads(p.read_text())
-                cases.append({
-                    "slug": p.parent.name,
-                    "primary": data["primary"],
-                    "target_type": data["target_type"],
-                    "risk_score": data["risk_score"],
-                    "breaches": len(data["breaches"]),
-                    "entities": len(data["entities"]),
-                    "last_updated": data["last_updated"],
-                })
-            except:
-                pass
-        self._emit("cases_loaded", {"cases": cases})
-        try:
-            kg_data = self.get_knowledge_graph_data(1500)
-            self._emit("knowledge_graph_data", kg_data)
-        except Exception as kg_err:
-            print(f"[desktop] Notice emitting knowledge graph data: {kg_err}")
 
-    def add_note(self, note: str):
-        if self._target:
-            self._target.notes.append(note)
-            self._target.save()
-            self._emit("note_saved", {"note": note})
 
-    def export_report(self):
-        if not self._target:
-            return
-        from exporters.html_report import generate
-        path = generate(self._target)
-        self._emit("report_ready", {"path": str(path)})
-    def get_evidence_uri(self, relative_path: str) -> str:
-        if not relative_path:
-            return ""
-        try:
-            path = None
-            if relative_path.startswith("file://"):
-                from urllib.parse import unquote, urlparse
-                p_str = unquote(urlparse(relative_path).path)
-                path = Path(p_str).resolve()
-            else:
-                p = Path(relative_path)
-                if p.is_absolute() and p.exists() and p.is_file():
-                    path = p.resolve()
-                else:
-                    rel = relative_path.lstrip("/").lstrip("./")
-                    from core.target_model import CASES_DIR
-                    if rel.startswith("cases/"):
-                        sub_rel = rel[len("cases/"):]
-                        candidates = [
-                            CASES_DIR / sub_rel,
-                            ROOT.parent / rel,
-                            Path.home() / ".jarvis" / "cases" / sub_rel,
-                            Path.home() / ".joe" / "cases" / sub_rel,
-                            Path.home() / ".jarvis" / rel,
-                            Path.home() / ".joe" / rel,
-                        ]
-                    else:
-                        candidates = [
-                            ROOT.parent / rel,
-                            CASES_DIR / rel,
-                            Path.home() / ".jarvis" / rel,
-                            Path.home() / ".joe" / rel,
-                        ]
-                    for cand in candidates:
-                        cand_res = cand.resolve()
-                        if cand_res.exists() and cand_res.is_file():
-                            path = cand_res
-                            break
-                    if path is None:
-                        path = (ROOT.parent / rel).resolve()
-
-            if path.exists() and path.is_file():
-                import base64
-                import mimetypes
-                
-                mime, _ = mimetypes.guess_type(path)
-                if not mime or not mime.startswith("image/"):
-                    suffix = path.suffix.lower()
-                    if suffix in (".jpg", ".jpeg"):
-                        mime = "image/jpeg"
-                    elif suffix == ".png":
-                        mime = "image/png"
-                    elif suffix == ".gif":
-                        mime = "image/gif"
-                    elif suffix == ".svg":
-                        mime = "image/svg+xml"
-                    elif suffix == ".webp":
-                        mime = "image/webp"
-                    else:
-                        mime = "image/png"
-
-                data = path.read_bytes()
-                b64_str = base64.b64encode(data).decode("ascii")
-                return f"data:{mime};base64,{b64_str}"
-        except Exception:
-            pass
-        return ""
 
     def get_map_texture(self) -> str:
         texture_path = ROOT.parent / "assets" / "world_outline.jpg"
@@ -4156,71 +3078,6 @@ class JarvisAPI:
                 url = abs_path.as_uri()
         webbrowser.open(url)
 
-    def _run_stalk(self, target: str, brief: CaseBrief = None, task_id: str = None):
-        if not task_id:
-            try:
-                from core.task_manager import get_task_manager
-                from core.task import TaskType
-                tm = get_task_manager()
-                task_obj = tm.create_task(
-                    type_=TaskType.OSINT_INVESTIGATE.value,
-                    title=f"OSINT: {target}",
-                    data={"target": target}
-                )
-                task_id = task_obj.task_id
-            except Exception:
-                pass
-
-        self._stalk_loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(self._stalk_loop)
-        orch = self._get_orchestrator()
-        self._stalk_task = self._stalk_loop.create_task(orch.stalk(target, brief=brief, task_id=task_id))
-        try:
-            self._stalk_loop.run_until_complete(self._stalk_task)
-        except asyncio.CancelledError:
-            print("[desktop] Investigation cancelled by user.")
-            if task_id:
-                try:
-                    from core.task_manager import get_task_manager
-                    get_task_manager().fail_task(task_id, "Investigation cancelled by user")
-                except Exception:
-                    pass
-            if self._target:
-                self._target.save()
-                self._stalk_loop.run_until_complete(self._on_done(self._target, aborted=True))
-            else:
-                self._emit("investigation_done", {
-                    "target": {"primary": target},
-                    "summary": "Investigation cancelled by user.",
-                    "state": "Cancelled",
-                    "aborted": True,
-                })
-                self._emit("error", {"message": "Investigation aborted before any data was gathered."})
-        except Exception as e:
-            print(f"[desktop] Error in stalk: {e}")
-            if task_id:
-                try:
-                    from core.task_manager import get_task_manager
-                    get_task_manager().fail_task(task_id, str(e))
-                except Exception:
-                    pass
-            self._emit("investigation_done", {
-                "target": getattr(self._target, "to_dict", lambda: {"primary": target})() if self._target else {"primary": target},
-                "summary": f"Investigation failed: {str(e)}",
-                "state": "Failed",
-                "error": True,
-            })
-            self._emit("error", {"message": f"I hit an error: {str(e)}"})
-        finally:
-            self._stalk_loop.close()
-            self._stalk_loop = None
-            self._stalk_task = None
-            self._active_target = None
-            self._active_investigation_task_id = None
-
-    def stop(self):
-        if self._stalk_task and self._stalk_loop:
-            self._stalk_loop.call_soon_threadsafe(self._stalk_task.cancel)
 
     def _synthesize_and_emit_sentence(self, sentence: str):
         if not self._voice or getattr(self, '_voice_muted', False):
@@ -4677,7 +3534,7 @@ class JarvisAPI:
         result = None
         for attempt in (1, 2):
             try:
-                result = self._voice.chat(question, self._target, on_token=on_token, image_path=image_path)
+                result = self._voice.chat(question, None, on_token=on_token, image_path=image_path)
                 if result and not result.get("error") and (result.get("text") or sent_count > 0):
                     break
             except Exception as e:
@@ -4808,16 +3665,6 @@ class JarvisAPI:
                     fallback_text = self._voice._sanitize_text_for_speech(result.get("text", "")) if self._voice else result.get("text", "")
                     self._emit("jarvis_tts_browser_fallback", {"text": fallback_text, "turn_id": tts_turn_id})
 
-        # Post-hoc grounding check audit on full assembled LLM response text
-        if self._target and result.get("text"):
-            try:
-                from narrative.grounding_check import verify_grounding
-                _, warnings = verify_grounding(result["text"], self._target)
-                if warnings:
-                    print(f"[desktop] Grounding audit warning for active case {self._target.primary}: {warnings}")
-            except Exception as e:
-                print(f"[desktop] Post-hoc grounding check audit notice: {e}")
-
         # Record full assembled response text into self._recent_agent_responses for full-utterance echo matching
         full_resp_text = (result.get("text") or "").strip()
         if full_resp_text:
@@ -4840,14 +3687,11 @@ class JarvisAPI:
             "rate_limited": result.get("rate_limited", False),
             "mode": result.get("mode", "advisor"),
             "error": result.get("error", False),
-            "open_dialog": result.get("open_dialog", False),
             "show_panel": result.get("show_panel", False),
             "search_query": result.get("search_query", ""),
             "turn_id": tts_turn_id,
         })
         print(f"[TIMING] Message done: +{(time.time() - t0)*1000.0:.1f}ms")
-        if result.get("open_dialog"):
-            self._emit("open_investigate_dialog", {})
         if result.get("show_panel"):
             # Search tasks have a dedicated floating TaskSurface. Never open the
             # legacy fixed action panel for the same operation.
@@ -4861,8 +3705,6 @@ class JarvisAPI:
                     "text": result["text"],
                     "structured_payload": result.get("panel_payload", {})
                 })
-        if "Generating HTML investigation report" in result.get("text", ""):
-            self.export_report()
         self._wake_window_expires = time.time() + 15.0
 
         # Record turn in short-term conversational context manager
@@ -4956,24 +3798,6 @@ class JarvisAPI:
             if not getattr(self, '_voice_muted', False):
                 self._start_follow_up_window()
 
-    def export_report(self) -> str:
-        """Export current investigation target findings to a standalone HTML report."""
-        if not self._target:
-            msg = "No active investigation case loaded to export."
-            self._emit("jarvis_answer", {"text": msg, "mode": "advisor"})
-            return msg
-        try:
-            from exporters.html_report import generate
-            report_path = generate(self._target)
-            msg = f"HTML investigation report generated successfully at: {report_path}"
-            print(f"[desktop] {msg}")
-            self._emit("jarvis_answer", {"text": f"Report exported for {self._target.primary}. Saved to: {report_path}", "mode": "investigation"})
-            return str(report_path)
-        except Exception as e:
-            err_msg = f"Failed to export report: {e}"
-            print(f"[desktop] {err_msg}")
-            self._emit("jarvis_answer", {"text": err_msg, "mode": "advisor"})
-            return err_msg
 
     def pick_image(self):
         """Open native file dialog to select an image for analysis."""
@@ -5012,81 +3836,12 @@ class JarvisAPI:
         except Exception as e:
             print(f"[desktop] save_dropped_image error: {e}")
 
-    def upload_images_for_geolocation(self, images_data: list, local_only: bool = False):
-        """
-        Intake up to 4 images for OSINT geolocation.
-        Saves originals to data/uploads/ with UUID filenames, runs EXIF pass & model analysis.
-        Strictly enforces <= 4 images, <= 10MB per image, and verified image formats (JPEG, PNG, WEBP).
-        """
-        import base64
-        from modules.image_geolocator import (
-            ImageGeolocator,
-            UPLOADS_DIR,
-            save_uploaded_image,
-            MAX_IMAGE_SIZE_BYTES,
-        )
 
-        if not isinstance(images_data, list):
-            return {"success": False, "error": "Invalid payload format; list expected", "analyses": []}
-
-        if len(images_data) > 4:
-            return {"success": False, "error": "Maximum 4 images allowed per upload request", "analyses": []}
-
-        UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
-        results = []
-        geolocator = ImageGeolocator()
-
-        for idx, item in enumerate(images_data[:4]):
-            data_url = item.get("data_url", "")
-            orig_name = item.get("filename", f"upload_{idx}.jpg")
-
-            if "," in data_url:
-                data_url = data_url.split(",", 1)[1]
-            try:
-                raw_bytes = base64.b64decode(data_url)
-            except Exception as ex:
-                results.append({"error": f"Invalid base64 encoding: {ex}", "filename": orig_name})
-                continue
-
-            dest_path, err = save_uploaded_image(raw_bytes, orig_name)
-            if err or not dest_path:
-                results.append({"error": err or "Failed to process image", "filename": orig_name})
-                continue
-
-            try:
-                analysis = geolocator.analyze(str(dest_path), local_only=local_only)
-                results.append(analysis)
-            except Exception as ex:
-                results.append({"error": str(ex), "filename": orig_name})
-
-        # Emit to frontend listeners
-        self._emit("image_geolocation_results", {"analyses": results})
-
-        # Speak summary of primary candidate if speech available
-        if results and results[0].get("speech_summary"):
-            try:
-                self._speak_and_suppress_echo(results[0]["speech_summary"])
-            except Exception:
-                pass
-
-        return {"success": True, "analyses": results}
-
-    def geolocate_image(self, image_path: str, local_only: bool = False):
-        """Direct analysis on a single image path."""
-        from modules.image_geolocator import ImageGeolocator
-        geolocator = ImageGeolocator()
-        analysis = geolocator.analyze(image_path, local_only=local_only)
-        if analysis.get("speech_summary"):
-            try:
-                self._speak_and_suppress_echo(analysis["speech_summary"])
-            except Exception:
-                pass
-        return analysis
 
     def copy_image_to_clipboard(self, image_path: str) -> bool:
         """Copy image file to system clipboard using wl-copy or xclip."""
-        from modules.image_geolocator import ImageGeolocator
-        return ImageGeolocator().copy_image_to_clipboard(image_path)
+        from modules.image_utils import copy_image_to_clipboard
+        return copy_image_to_clipboard(image_path)
 
     def copy_text_to_clipboard(self, text: str) -> bool:
         """Reliably copy text to system clipboard using wl-copy or xclip."""
@@ -5126,8 +3881,8 @@ class JarvisAPI:
 
     def open_image_folder(self, image_path: str) -> bool:
         """Open parent folder of image in file manager."""
-        from modules.image_geolocator import ImageGeolocator
-        return ImageGeolocator().open_image_folder(image_path)
+        from modules.image_utils import open_image_folder
+        return open_image_folder(image_path)
 
     def submit_image(self, image_path: str, prompt: str):
         """Analyze an attached image with prompt via JarvisVoice multimodal AI."""
@@ -5139,8 +3894,8 @@ class JarvisAPI:
         def on_token(chunk: str):
             self._emit("jarvis_stream_chunk", {"chunk": chunk})
 
-        full_prompt = prompt if prompt else "Analyze this image in detail and tell me what you observe from an OSINT investigator perspective."
-        result = self._voice.chat(full_prompt, self._target, on_token=on_token, image_path=image_path)
+        full_prompt = prompt if prompt else "Analyze this image in detail and tell me what you observe."
+        result = self._voice.chat(full_prompt, None, on_token=on_token, image_path=image_path)
         if result.get("rate_limited"):
             self._emit("rate_limited", {})
 
@@ -5152,105 +3907,8 @@ class JarvisAPI:
             "error": result.get("error", False)
         })
 
-    async def _on_status(self, msg: str):
-        primary_target = getattr(self._target, "primary", None) if getattr(self, "_target", None) else getattr(self, "_active_target", None)
-        case_title = getattr(self._target, "case_title", None) if getattr(self, "_target", None) else None
-        self._emit("scan_status", {
-            "message": msg,
-            "target": primary_target,
-            "case_title": case_title or primary_target,
-            "is_investigation": True,
-        })
 
-    async def _on_find(self, entity, target):
-        self._target = target
-        self._last_entity = entity  # Track for false-positive command
-        
-        is_verified = entity.metadata.get("verified")
-        conf = entity.confidence
-        
-        # Real-time UI status emission (No per-finding SLM calls — single closing monologue runs at end)
-        url_val = (
-            entity.metadata.get("url", "")
-            or entity.metadata.get("profile", "")
-            or entity.metadata.get("source_url", "")
-            or entity.metadata.get("link", "")
-        )
 
-        shot = entity.metadata.get("screenshot_url") or entity.metadata.get("screenshot_path")
-        if shot and not shot.startswith("/") and not shot.startswith("http") and not shot.startswith("data:"):
-            shot = f"/{shot}"
-        if shot:
-            entity.metadata["screenshot_path"] = shot
-            entity.metadata["screenshot_url"] = shot
-
-        self._emit("entity_found", {
-            "type": entity.entity_type,
-            "value": entity.value,
-            "platform": entity.platform or "",
-            "confidence": conf,
-            "url": url_val,
-            "verified": is_verified,
-            "quote": None,
-            "should_narrate": False,
-            "screenshot_path": shot,
-            "screenshot_url": shot,
-            "avatar_path": entity.metadata.get("avatar_path"),
-            "metadata": entity.metadata,
-            "discovered_from": (
-                entity.metadata.get("discovered_from")
-                or entity.metadata.get("parent_entity")
-                or (entity.metadata.get("related_to", {}).get("username") if isinstance(entity.metadata.get("related_to"), dict) else None)
-            ),
-            "corroborated_with": entity.metadata.get("corroborated_with", []),
-            "related_to": entity.metadata.get("related_to"),
-            "is_investigation": True,
-        })
-
-    async def _on_done(self, target, aborted=False):
-        self._target = target
-        error = False
-        from core.orchestrator import format_investigation_summary, get_sources_and_statuses
-        summary_text = format_investigation_summary(target)
-        sources_status = get_sources_and_statuses(target)
-
-        if aborted:
-            status_state = "Cancelled"
-            summary_text = "Investigation cancelled by user."
-            used_gemini = False
-        else:
-            has_warnings = any(info.get("status") in ("skipped", "failed", "rate limited") for info in sources_status.values())
-            status_state = "Finished with warnings" if has_warnings else "Finished"
-            used_gemini = False
-
-        verified_count = len([e for e in getattr(target, 'entities', []) if e.metadata.get('verified') is True or getattr(e, 'verified', None) is True])
-        uncertain_count = len([e for e in getattr(target, 'entities', []) if e.metadata.get('verified') is None and getattr(e, 'verified', None) is None])
-        rejected_count = len([e for e in getattr(target, 'entities', []) if e.metadata.get('verified') is False or getattr(e, 'verified', None) is False])
-
-        if getattr(self, '_memory', None):
-            self._memory.add("jarvis", summary_text)
-
-        case_title = getattr(target, "case_title", None) or getattr(target, "primary", None)
-        self._emit("investigation_done", {
-            "target": target.to_dict(),
-            "case_title": case_title,
-            "summary": summary_text,
-            "monologue": summary_text,
-            "state": status_state,
-            "report_path": getattr(target, 'report_path', None),
-            "sources_status": sources_status,
-            "counts": {
-                "verified": verified_count,
-                "uncertain": uncertain_count,
-                "rejected": rejected_count,
-            },
-            "audio": None,
-            "used_gemini": used_gemini,
-            "error": error,
-            "aborted": aborted,
-        })
-        self._emit("show_thinking", {"state": False})
-        self._speak_and_suppress_echo(summary_text)
 
     def transcribe_audio(self, audio_b64: str) -> dict:
         """
@@ -6287,11 +4945,6 @@ def setup_jarvis_bottle_routes(app, server_root_path, api=None, server_uid=None,
     Enforces strict local static asset serving and deterministic 404 handling.
     """
     import bottle
-    try:
-        cleanup_stale_staging_folders()
-    except Exception as e:
-        print(f"[desktop] Bottle startup staging cleanup notice: {e}")
-
     if server_uid:
         @app.post(f'/js_api/{server_uid}')
         def js_api():
@@ -6318,107 +4971,12 @@ def setup_jarvis_bottle_routes(app, server_root_path, api=None, server_uid=None,
             return json.dumps(api.notify_tts_playback_finished(turn_id))
         return json.dumps({"success": True})
 
-    @app.route('/api/adsb/<feed>')
-    def _bottle_adsb(feed="mil"):
-        bottle.response.content_type = 'application/json'
-        demo_req = bottle.request.query.get("demo", "false").lower() in ("true", "1")
-        if api and hasattr(api, 'get_adsb_flights'):
-            try:
-                return json.dumps(api.get_adsb_flights(feed, demo_mode=demo_req))
-            except TypeError:
-                return json.dumps(api.get_adsb_flights(feed))
-        return json.dumps({"flights": []})
 
-    @app.route('/api/military')
-    def _bottle_military():
-        bottle.response.headers['Access-Control-Allow-Origin'] = '*'
-        bottle.response.headers['X-Feed-Source'] = 'ADSB.lol Military'
-        bottle.response.headers['X-Feed-Cache'] = 'LIVE'
-        bottle.response.content_type = 'application/json'
-        demo_req = bottle.request.query.get("demo", "false").lower() in ("true", "1")
-        if api and hasattr(api, 'get_adsb_flights'):
-            try:
-                return json.dumps(api.get_adsb_flights('mil', demo_mode=demo_req))
-            except TypeError:
-                return json.dumps(api.get_adsb_flights('mil'))
-        return json.dumps({"ac": []})
 
-    @app.route('/api/flights')
-    def _bottle_flights():
-        bottle.response.headers['Access-Control-Allow-Origin'] = '*'
-        bottle.response.headers['X-Feed-Source'] = 'Airplanes.Live / OpenSky'
-        bottle.response.headers['X-Feed-Cache'] = 'LIVE'
-        bottle.response.content_type = 'application/json'
-        feed = bottle.request.query.get('feed', 'all')
-        demo_req = bottle.request.query.get("demo", "false").lower() in ("true", "1")
-        if api and hasattr(api, 'get_adsb_flights'):
-            try:
-                return json.dumps(api.get_adsb_flights(feed, demo_mode=demo_req))
-            except TypeError:
-                return json.dumps(api.get_adsb_flights(feed))
-        return json.dumps({"ac": []})
 
-    @app.route('/api/flights/enrichment')
-    def _bottle_flight_enrichment():
-        bottle.response.headers['Access-Control-Allow-Origin'] = '*'
-        bottle.response.content_type = 'application/json'
-        callsign = bottle.request.query.get('callsign', '')
-        hex_code = bottle.request.query.get('hex', '')
-        lat = bottle.request.query.get('lat')
-        lon = bottle.request.query.get('lon')
-        cur_lat = None
-        cur_lon = None
-        try:
-            if lat is not None and lat != '':
-                cur_lat = float(lat)
-            if lon is not None and lon != '':
-                cur_lon = float(lon)
-        except (ValueError, TypeError):
-            pass
-        from modules.flight_intel import get_flight_intel_engine
-        enrichment = get_flight_intel_engine().get_flight_enrichment(
-            callsign=callsign,
-            icao_hex=hex_code,
-            current_lat=cur_lat,
-            current_lon=cur_lon
-        )
-        return json.dumps(enrichment)
 
-    @app.route('/api/flights/search', method=['GET', 'OPTIONS'])
-    def _bottle_flight_search():
-        bottle.response.headers['Access-Control-Allow-Origin'] = '*'
-        bottle.response.headers['Access-Control-Allow-Methods'] = 'GET, OPTIONS'
-        bottle.response.content_type = 'application/json'
-        if bottle.request.method == 'OPTIONS':
-            return ""
-        q = bottle.request.query.get('q', '').strip()
-        from modules.flight_intel import search_flights
-        return json.dumps(search_flights(q))
 
-    @app.route('/api/flights/trail', method=['GET', 'OPTIONS'])
-    def _bottle_flight_trail():
-        bottle.response.headers['Access-Control-Allow-Origin'] = '*'
-        bottle.response.headers['Access-Control-Allow-Methods'] = 'GET, OPTIONS'
-        bottle.response.content_type = 'application/json'
-        if bottle.request.method == 'OPTIONS':
-            return ""
-        hex_code = bottle.request.query.get('hex', '').strip()
-        callsign = bottle.request.query.get('callsign', '').strip()
-        from modules.flight_intel import get_flight_trail_store
-        store = get_flight_trail_store()
-        trail = store.get_trail(hex_code) or (store.get_trail(callsign) if callsign else [])
-        return json.dumps({"trail": trail})
 
-    @app.route('/api/flights/history', method=['GET', 'OPTIONS'])
-    def _bottle_flight_history():
-        bottle.response.headers['Access-Control-Allow-Origin'] = '*'
-        bottle.response.headers['Access-Control-Allow-Methods'] = 'GET, OPTIONS'
-        bottle.response.content_type = 'application/json'
-        if bottle.request.method == 'OPTIONS':
-            return ""
-        hex_code = bottle.request.query.get('hex', '').strip()
-        from modules.flight_intel import get_flight_history
-        return json.dumps(get_flight_history(hex_code))
 
     @app.route('/api/diagnostics/system', method=['GET', 'OPTIONS'])
     def _bottle_diagnostics_system():
@@ -6466,120 +5024,7 @@ def setup_jarvis_bottle_routes(app, server_root_path, api=None, server_uid=None,
         success = notifier.send_desktop_notification(title, message, urgency=urgency)
         return json.dumps({'success': success, 'title': title, 'sanitized_message': message})
 
-    @app.route('/api/vessels', method=['GET', 'POST', 'OPTIONS'])
-    def _bottle_vessels():
-        bottle.response.headers['Access-Control-Allow-Origin'] = '*'
-        bottle.response.headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS'
-        bottle.response.headers['Access-Control-Allow-Headers'] = 'Content-Type, Origin, Accept'
-        bottle.response.headers['X-Feed-Source'] = 'OSIRIS Maritime AIS'
-        if bottle.request.method == 'OPTIONS':
-            return ""
-        bottle.response.content_type = 'application/json'
 
-        from modules.maritime_intel import get_maritime_client
-        client = get_maritime_client()
-
-        lat = None
-        lon = None
-        radius_km = None
-        bounds = None
-        vtype = bottle.request.query.get('type')
-        limit = 60
-
-        if bottle.request.method == 'POST' and bottle.request.json:
-            lat = bottle.request.json.get('lat')
-            lon = bottle.request.json.get('lon')
-            radius_km = bottle.request.json.get('radius_km')
-            bounds = bottle.request.json.get('bounds')
-            vtype = bottle.request.json.get('type', vtype)
-            limit = int(bottle.request.json.get('limit', 60))
-        else:
-            try:
-                if bottle.request.query.get('lat') and bottle.request.query.get('lon'):
-                    lat = float(bottle.request.query.get('lat'))
-                    lon = float(bottle.request.query.get('lon'))
-                    radius_km = float(bottle.request.query.get('radius_km', 250))
-            except (ValueError, TypeError):
-                pass
-            south = bottle.request.query.get('south')
-            if south is not None:
-                try:
-                    bounds = {
-                        'south': float(south),
-                        'west': float(bottle.request.query.get('west', -180)),
-                        'north': float(bottle.request.query.get('north', 90)),
-                        'east': float(bottle.request.query.get('east', 180)),
-                    }
-                except (ValueError, TypeError):
-                    pass
-            try:
-                limit = int(bottle.request.query.get('limit', 60))
-            except (ValueError, TypeError):
-                limit = 60
-
-        query = bottle.request.query.get('query') or bottle.request.query.get('mmsi')
-        if query:
-            match = client.find_vessel(query)
-            if match:
-                return json.dumps({"vessels": [match], "total": 1, "source": "tactical_ais_fleet"})
-            return json.dumps({"vessels": [], "total": 0, "source": "tactical_ais_fleet"})
-
-        demo_req = bottle.request.query.get("demo", "false").lower() in ("true", "1")
-        return json.dumps(client.get_vessels_in_area(
-            lat=lat,
-            lon=lon,
-            radius_km=radius_km,
-            bounds=bounds,
-            vessel_type=vtype,
-            limit=limit,
-            demo_mode=demo_req
-        ))
-
-    @app.route('/api/ground-intel', method=['GET', 'POST', 'OPTIONS'])
-    def _bottle_ground_intel():
-        bottle.response.headers['Access-Control-Allow-Origin'] = '*'
-        bottle.response.headers['Access-Control-Allow-Methods'] = 'GET, POST, OPTIONS'
-        bottle.response.headers['Access-Control-Allow-Headers'] = 'Content-Type, Origin, Accept'
-        bottle.response.headers['X-Feed-Source'] = 'OSINT Ground Telemetry'
-        if bottle.request.method == 'OPTIONS':
-            return ""
-        bottle.response.content_type = 'application/json'
-
-        from modules.ground_intel import get_ground_intel_client
-        client = get_ground_intel_client()
-
-        lat = None
-        lon = None
-        radius_km = 35.0
-        loc = bottle.request.query.get('location')
-        limit = 40
-
-        if bottle.request.method == 'POST' and bottle.request.json:
-            lat = bottle.request.json.get('lat')
-            lon = bottle.request.json.get('lon')
-            radius_km = float(bottle.request.json.get('radius_km', 35.0))
-            loc = bottle.request.json.get('location', loc)
-            limit = int(bottle.request.json.get('limit', 40))
-        else:
-            try:
-                if bottle.request.query.get('lat') and bottle.request.query.get('lon'):
-                    lat = float(bottle.request.query.get('lat'))
-                    lon = float(bottle.request.query.get('lon'))
-                    radius_km = float(bottle.request.query.get('radius_km', 35.0))
-            except (ValueError, TypeError):
-                pass
-            try:
-                limit = int(bottle.request.query.get('limit', 40))
-            except (ValueError, TypeError):
-                limit = 40
-
-        return json.dumps(client.get_ground_media_in_area(
-            lat=lat,
-            lon=lon,
-            radius_km=radius_km,
-            location=loc,
-            limit=limit
-        ))
 
     @app.route('/api/cyber-news', method=['GET', 'OPTIONS'])
     def _bottle_cyber_news():
@@ -6624,28 +5069,7 @@ def setup_jarvis_bottle_routes(app, server_root_path, api=None, server_uid=None,
             return json.dumps(api.get_firms_hotspots())
         return json.dumps({"hotspots": []})
 
-    @app.route('/api/satellites/active')
-    def _bottle_satellites_active():
-        bottle.response.headers['Access-Control-Allow-Origin'] = '*'
-        bottle.response.content_type = 'application/json'
-        cat = bottle.request.query.get('category', '')
-        try:
-            limit = int(bottle.request.query.get('limit', 1500))
-        except (ValueError, TypeError):
-            limit = 1500
-        if api and hasattr(api, 'get_active_satellites'):
-            return json.dumps(api.get_active_satellites(category=cat, limit=limit))
-        from modules.osiris_intel import get_osiris_client
-        return json.dumps(get_osiris_client().get_satellites(category=cat, limit=limit, return_meta=True))
 
-    @app.route('/api/conflicts/active')
-    def _bottle_conflicts_active():
-        bottle.response.headers['Access-Control-Allow-Origin'] = '*'
-        bottle.response.content_type = 'application/json'
-        if api and hasattr(api, 'get_active_conflicts'):
-            return json.dumps(api.get_active_conflicts())
-        from modules.osiris_intel import get_osiris_client
-        return json.dumps(get_osiris_client().get_conflicts(return_meta=True))
 
     _OVERPASS_CACHE = {}
 
@@ -6753,64 +5177,12 @@ def setup_jarvis_bottle_routes(app, server_root_path, api=None, server_uid=None,
 
     @app.route('/uploads/<filepath:path>')
     def _bottle_uploads(filepath):
-        from modules.image_geolocator import UPLOADS_DIR, validate_safe_image_path
+        from modules.image_utils import UPLOADS_DIR, validate_safe_image_path
         safe_path = validate_safe_image_path(str(UPLOADS_DIR / filepath))
         if not safe_path:
             return bottle.HTTPResponse("Forbidden", status=403)
         return bottle.static_file(safe_path.name, root=str(UPLOADS_DIR))
 
-    @app.route('/api/geolocate/upload', method=['POST', 'OPTIONS'])
-    def _bottle_geolocate_upload():
-        bottle.response.headers['Access-Control-Allow-Origin'] = '*'
-        bottle.response.headers['Access-Control-Allow-Methods'] = 'POST, OPTIONS'
-        bottle.response.headers['Access-Control-Allow-Headers'] = 'Content-Type'
-        if bottle.request.method == 'OPTIONS':
-            return ""
-        bottle.response.content_type = 'application/json'
-
-        body = bottle.request.json or {}
-        images_data = body.get('images', [])
-        local_only = bool(body.get('local_only', False))
-
-        if not isinstance(images_data, list):
-            bottle.response.status = 400
-            return json.dumps({"success": False, "error": "Invalid format: 'images' must be a list"})
-
-        if len(images_data) > 4:
-            bottle.response.status = 400
-            return json.dumps({"success": False, "error": "Maximum 4 images allowed per request"})
-
-        if api and hasattr(api, 'upload_images_for_geolocation'):
-            res = api.upload_images_for_geolocation(images_data, local_only=local_only)
-            if not res.get("success", False) and "error" in res:
-                bottle.response.status = 400
-            return json.dumps(res)
-
-        from modules.image_geolocator import ImageGeolocator, UPLOADS_DIR, save_uploaded_image
-        import base64
-        UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
-        results = []
-        geolocator = ImageGeolocator()
-        for idx, item in enumerate(images_data[:4]):
-            data_url = item.get("data_url", "")
-            orig_name = item.get("filename", f"upload_{idx}.jpg")
-            if "," in data_url:
-                data_url = data_url.split(",", 1)[1]
-            try:
-                raw_bytes = base64.b64decode(data_url)
-            except Exception as ex:
-                results.append({"error": f"Invalid base64 encoding: {ex}", "filename": orig_name})
-                continue
-            dest_path, err = save_uploaded_image(raw_bytes, orig_name)
-            if err or not dest_path:
-                results.append({"error": err or "Failed to process image", "filename": orig_name})
-                continue
-            try:
-                analysis = geolocator.analyze(str(dest_path), local_only=local_only)
-                results.append(analysis)
-            except Exception as ex:
-                results.append({"error": str(ex), "filename": orig_name})
-        return json.dumps({"success": True, "analyses": results})
 
     @app.route('/api/clipboard/copy_text', method=['POST', 'OPTIONS'])
     def _bottle_copy_text():
@@ -6835,11 +5207,11 @@ def setup_jarvis_bottle_routes(app, server_root_path, api=None, server_uid=None,
         bottle.response.content_type = 'application/json'
         body = bottle.request.json or {}
         image_path = body.get('image_path', '')
-        from modules.image_geolocator import ImageGeolocator, validate_safe_image_path
+        from modules.image_utils import copy_image_to_clipboard, validate_safe_image_path
         if not validate_safe_image_path(image_path):
             bottle.response.status = 400
             return json.dumps({"success": False, "error": "Invalid or unauthorized image path"})
-        ok = ImageGeolocator().copy_image_to_clipboard(image_path)
+        ok = copy_image_to_clipboard(image_path)
         return json.dumps({"success": ok})
 
     @app.route('/api/geolocate/open_folder', method=['POST', 'OPTIONS'])
@@ -6852,11 +5224,11 @@ def setup_jarvis_bottle_routes(app, server_root_path, api=None, server_uid=None,
         bottle.response.content_type = 'application/json'
         body = bottle.request.json or {}
         image_path = body.get('image_path', '')
-        from modules.image_geolocator import ImageGeolocator, validate_safe_image_path
+        from modules.image_utils import open_image_folder, validate_safe_image_path
         if not validate_safe_image_path(image_path):
             bottle.response.status = 400
             return json.dumps({"success": False, "error": "Invalid or unauthorized image path"})
-        ok = ImageGeolocator().open_image_folder(image_path)
+        ok = open_image_folder(image_path)
         return json.dumps({"success": ok})
 
     def _handle_image_uploads(request, target_dir: Path):
@@ -6909,200 +5281,12 @@ def setup_jarvis_bottle_routes(app, server_root_path, api=None, server_uid=None,
 
         return json.dumps({"success": True, "files": results})
 
-    @app.route('/api/staging/create_session', method=['POST', 'OPTIONS'])
-    def _bottle_staging_create_session():
-        if not _validate_local_origin_and_host(bottle.request):
-            return bottle.HTTPResponse(json.dumps({"error": "Forbidden - local access only"}), status=403, headers={'Content-Type': 'application/json'})
-        if bottle.request.method == 'OPTIONS':
-            return ""
-        bottle.response.content_type = 'application/json'
-        if api and hasattr(api, 'create_staging_session'):
-            res = api.create_staging_session()
-            if not res.get("success"):
-                bottle.response.status = 429 if "Maximum" in res.get("error", "") else 400
-            return json.dumps(res)
-        from core.target_model import CASES_DIR
-        staging_base = CASES_DIR / ".staging"
-        staging_base.mkdir(parents=True, exist_ok=True)
-        existing = [p for p in staging_base.iterdir() if p.is_dir() and _SESSION_ID_REGEX.match(p.name)]
-        if len(existing) >= 5:
-            cleanup_stale_staging_folders()
-            existing = [p for p in staging_base.iterdir() if p.is_dir() and _SESSION_ID_REGEX.match(p.name)]
-            if len(existing) >= 5:
-                bottle.response.status = 429
-                return json.dumps({"success": False, "error": "Maximum concurrent staging sessions reached"})
-        sid = secrets.token_hex(16)
-        (staging_base / sid).mkdir(parents=True, exist_ok=True)
-        return json.dumps({"success": True, "session_id": sid})
 
-    @app.route('/api/staging/<session_id>/uploads', method=['POST', 'OPTIONS'])
-    def _bottle_staging_uploads(session_id):
-        if not _validate_local_origin_and_host(bottle.request):
-            return bottle.HTTPResponse(json.dumps({"error": "Forbidden - local access only"}), status=403, headers={'Content-Type': 'application/json'})
-        if bottle.request.method == 'OPTIONS':
-            return ""
-        bottle.response.content_type = 'application/json'
 
-        if not _SESSION_ID_REGEX.match(session_id):
-            bottle.response.status = 400
-            return json.dumps({"success": False, "error": "Invalid session_id"})
 
-        if bottle.request.content_length and bottle.request.content_length > 40 * 1024 * 1024:
-            bottle.response.status = 413
-            return json.dumps({"success": False, "error": "Payload exceeds 40MB limit"})
 
-        from core.target_model import CASES_DIR
-        staging_base = CASES_DIR / ".staging"
-        staging_dir = staging_base / session_id
 
-        if not staging_dir.exists():
-            existing = [p for p in staging_base.iterdir() if p.is_dir() and _SESSION_ID_REGEX.match(p.name)]
-            if len(existing) >= 5:
-                cleanup_stale_staging_folders()
-                existing = [p for p in staging_base.iterdir() if p.is_dir() and _SESSION_ID_REGEX.match(p.name)]
-                if len(existing) >= 5:
-                    bottle.response.status = 429
-                    return json.dumps({"success": False, "error": "Maximum concurrent staging sessions reached"})
-            staging_dir.mkdir(parents=True, exist_ok=True)
 
-        return _handle_image_uploads(bottle.request, staging_dir)
-
-    @app.route('/api/staging/<session_id>/cancel', method=['POST', 'OPTIONS'])
-    def _bottle_staging_cancel(session_id):
-        if not _validate_local_origin_and_host(bottle.request):
-            return bottle.HTTPResponse(json.dumps({"error": "Forbidden - local access only"}), status=403, headers={'Content-Type': 'application/json'})
-        if bottle.request.method == 'OPTIONS':
-            return ""
-        bottle.response.content_type = 'application/json'
-
-        if not _SESSION_ID_REGEX.match(session_id):
-            bottle.response.status = 400
-            return json.dumps({"success": False, "error": "Invalid session_id"})
-
-        if api and hasattr(api, 'cancel_staging_session'):
-            return json.dumps(api.cancel_staging_session(session_id))
-
-        from core.target_model import CASES_DIR
-        staging_dir = CASES_DIR / ".staging" / session_id
-        if staging_dir.exists():
-            shutil.rmtree(staging_dir, ignore_errors=True)
-        return json.dumps({"success": True})
-
-    @app.route('/api/suggest_variants', method=['POST', 'OPTIONS'])
-    def _bottle_suggest_variants():
-        if not _validate_local_origin_and_host(bottle.request):
-            return bottle.HTTPResponse(json.dumps({"error": "Forbidden - local access only"}), status=403, headers={'Content-Type': 'application/json'})
-        if bottle.request.method == 'OPTIONS':
-            return ""
-        bottle.response.content_type = 'application/json'
-        try:
-            data = bottle.request.json or {}
-            text = str(data.get("text", ""))
-            id_type = str(data.get("id_type", "username"))
-            if len(text) > 120:
-                return json.dumps([])
-            from core.voice_variants import suggest_identifier_variants
-            return json.dumps(suggest_identifier_variants(text, id_type))
-        except Exception:
-            return json.dumps([])
-
-    @app.route('/api/cases/<slug>/uploads', method=['POST', 'OPTIONS'])
-    def _bottle_case_uploads(slug):
-        if not _validate_local_origin_and_host(bottle.request):
-            return bottle.HTTPResponse(json.dumps({"error": "Forbidden - local access only"}), status=403, headers={'Content-Type': 'application/json'})
-        if bottle.request.method == 'OPTIONS':
-            return ""
-        bottle.response.content_type = 'application/json'
-
-        safe_slug = re.sub(r'[^a-zA-Z0-9_\-\.]', '_', slug).strip('._-')
-        if not safe_slug or ".." in slug:
-            bottle.response.status = 400
-            return json.dumps({"success": False, "error": "Invalid case slug"})
-
-        if bottle.request.content_length and bottle.request.content_length > 40 * 1024 * 1024:
-            bottle.response.status = 413
-            return json.dumps({"success": False, "error": "Payload exceeds 40MB limit"})
-
-        from core.target_model import CASES_DIR
-        case_dir = CASES_DIR / safe_slug
-        uploads_dir = case_dir / "uploads"
-        uploads_dir.mkdir(parents=True, exist_ok=True)
-
-        return _handle_image_uploads(bottle.request, uploads_dir)
-
-    @app.route('/api/cases/start_brief', method=['POST', 'OPTIONS'])
-    def _bottle_cases_start_brief():
-        if not _validate_local_origin_and_host(bottle.request):
-            return bottle.HTTPResponse(json.dumps({"error": "Forbidden - local access only"}), status=403, headers={'Content-Type': 'application/json'})
-        if bottle.request.method == 'OPTIONS':
-            return ""
-        bottle.response.content_type = 'application/json'
-
-        body = bottle.request.json or {}
-        if api and hasattr(api, 'start_brief_investigation'):
-            res = api.start_brief_investigation(body)
-            if not res.get("success"):
-                if res.get("conflict"):
-                    bottle.response.status = 409
-                else:
-                    bottle.response.status = 400
-            return json.dumps(res)
-        curr_api = JarvisAPI(None)
-        res = curr_api.start_brief_investigation(body)
-        if not res.get("success"):
-            if res.get("conflict"):
-                bottle.response.status = 409
-            else:
-                bottle.response.status = 400
-        return json.dumps(res)
-
-    @app.route('/cases/<case_path:path>')
-    def serve_case_evidence(case_path):
-        import mimetypes
-        from core.target_model import CASES_DIR
-
-        pure_path = (case_path.split('?')[0] if case_path else "").strip()
-        safe_path = os.path.normpath(pure_path).lstrip(os.sep)
-
-        # Strict directory traversal defense & dot-path protection
-        if ".." in safe_path or safe_path.startswith("..") or os.path.isabs(safe_path) or any(part.startswith('.') for part in Path(safe_path).parts):
-            return bottle.HTTPResponse("Forbidden", status=403)
-
-        candidate_bases = [
-            CASES_DIR,
-            Path.home() / ".jarvis" / "cases",
-            Path.home() / ".joe" / "cases",
-        ]
-
-        for base in candidate_bases:
-            try:
-                base_abs = base.resolve()
-                target_file = (base / safe_path).resolve()
-                if not str(target_file).startswith(str(base_abs)):
-                    continue
-                if target_file.is_file():
-                    mime, _ = mimetypes.guess_type(str(target_file))
-                    if not mime:
-                        ext = target_file.suffix.lower()
-                        if ext == ".png":
-                            mime = "image/png"
-                        elif ext in (".jpg", ".jpeg"):
-                            mime = "image/jpeg"
-                        elif ext == ".json":
-                            mime = "application/json"
-                        else:
-                            mime = "application/octet-stream"
-                    res = bottle.static_file(safe_path, root=str(base_abs), mimetype=mime)
-                    res.set_header('Cache-Control', 'public, max-age=3600')
-                    return res
-            except Exception:
-                continue
-
-        return bottle.HTTPResponse(
-            json.dumps({"error": "Case evidence not found", "path": case_path}),
-            status=404,
-            headers={'Content-Type': 'application/json'}
-        )
 
     @app.route('/')
     @app.route('/<file:path>')
@@ -7465,20 +5649,8 @@ def get_active_api() -> Optional[JarvisAPI]:
     return _active_api_instance
 
 
-def request_investigation(text_or_target: str, source: str = "typed", **kwargs) -> Dict[str, Any]:
-    api = get_active_api()
-    if api is not None:
-        return api.request_investigation(text_or_target, source=source, **kwargs)
-    temp_api = JarvisAPI(None)
-    return temp_api.request_investigation(text_or_target, source=source, **kwargs)
 
 
-def start_investigation(target: str, **kwargs) -> Dict[str, Any]:
-    api = get_active_api()
-    if api is not None:
-        return api.start_investigation(target, **kwargs)
-    temp_api = JarvisAPI(None)
-    return temp_api.start_investigation(target, **kwargs)
 
 
 

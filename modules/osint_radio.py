@@ -1,5 +1,5 @@
 """
-OSINT Radio Engine for JARVIS.
+Radio Engine for JARVIS.
 Provides authentic tactical, scanner, aviation, maritime, weather, and news streams.
 Integrates with Radio Browser API (https://api.radio-browser.info), verified URLs, 24h caching,
 and curated stations.
@@ -59,7 +59,7 @@ def check_stream_url(url: str, timeout: float = 3.0) -> bool:
         req = urllib.request.Request(
             url,
             headers={
-                "User-Agent": "Mozilla/5.0 (compatible; JARVIS-OSINT-Radio/1.0)",
+                "User-Agent": "Mozilla/5.0 (compatible; JARVIS-Radio/1.0)",
                 "Range": "bytes=0-1024"
             }
         )

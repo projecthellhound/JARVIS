@@ -1,7 +1,7 @@
 # core/doctor.py
 """
 Diagnostic system doctor for J.A.R.V.I.S.
-Checks status of required OSINT tools and configured API keys.
+Checks status of required tools and configured API keys.
 """
 
 import os
@@ -33,7 +33,7 @@ def extract_tool_version(tool_path: str, env: dict) -> str:
     except Exception:
         pass
 
-    # 2. Try --help (fallback for tools like holehe that do not support --version)
+    # 2. Try --help (fallback for tools that do not support --version)
     try:
         p = subprocess.run(
             [tool_path, "--help"],
@@ -57,7 +57,7 @@ def extract_tool_version(tool_path: str, env: dict) -> str:
 
 
 def check_tool_status(tool_name: str) -> Dict[str, str]:
-    """Check existence, path, and version of an OSINT tool."""
+    """Check existence, path, and version of a tool."""
     path = find_tool(tool_name)
     if not path:
         return {
@@ -80,40 +80,8 @@ def check_tool_status(tool_name: str) -> Dict[str, str]:
 def run_doctor() -> None:
     """Run full diagnostic checks and print output to stdout."""
     print("=== JARVIS System Doctor ===")
-    print("\nOSINT Tools:")
-    tools = ["sherlock", "maigret", "holehe"]
-    for t in tools:
-        status = check_tool_status(t)
-        print(f"[{status['name']}]")
-        print(f"  Found: {status['found']}")
-        print(f"  Path: {status['path']}")
-        print(f"  Version: {status['version']}")
-
     print("\nOptional API Keys:")
     for key in CONFIG_KEY_SPECS:
-        if key in ("AUTO_OPEN_COLD_ROOM", "ALWAYS_CONFIRM_INVESTIGATIONS"):
-            continue
         cfg = "YES" if is_key_configured(key) else "NO"
         print(f"  {key}: Configured: {cfg}")
 
-    print("\nUI Configuration:")
-    confirm_cfg = "YES" if get_config("ALWAYS_CONFIRM_INVESTIGATIONS", False) else "NO"
-    print(f"  ALWAYS_CONFIRM_INVESTIGATIONS: {confirm_cfg}")
-    cold_room_cfg = "YES" if get_config("AUTO_OPEN_COLD_ROOM", True) else "NO"
-    print(f"  AUTO_OPEN_COLD_ROOM: {cold_room_cfg}")
-
-    print("\nHeadless Browser (Playwright):")
-    try:
-        from modules.headless_probe import get_playwright_status
-        pw_status = get_playwright_status()
-        pw_avail = "YES" if pw_status.get("available") else "NO"
-        print(f"  Worker Available: {pw_avail}")
-        print(f"  Interpreter: {pw_status.get('interpreter', 'not found')}")
-        print(f"  Browser: {pw_status.get('browser', 'none')}")
-        if not pw_status.get("available"):
-            print(f"  Reason: {pw_status.get('reason', 'unknown')}")
-            print(f"  Fix: Run `{pw_status.get('setup_cmd', 'bash scripts/setup_playwright.sh')}`")
-    except Exception as exc:
-        print(f"  Worker Available: NO")
-        print(f"  Reason: Error querying status ({exc})")
-        print(f"  Fix: Run `bash scripts/setup_playwright.sh`")
