@@ -4481,10 +4481,6 @@ body.voiceos-mode #jarvis-hud-notch-wrapper {
           <span>🌧️ PRECIPITATION RADAR (RAINVIEWER)</span>
           <div class="toggle-pill"></div>
         </div>
-        <div class="globe-layer-toggle" id="btn-toggle-city-level" onclick="window.toggleCityLevelIntel()">
-          <span>🏙️ CITY-LEVEL CONTACTS</span>
-          <div class="toggle-pill"></div>
-        </div>
         <div class="globe-layer-toggle" id="layer-toggle-demo-mode" onclick="window.toggleDemoMode()" style="border-top:1px solid rgba(255,255,255,0.08); margin-top:4px; padding-top:4px;" title="Toggle Simulation / Demo Mode for Offline Telemetry">
           <span style="color:#F59E0B; font-weight:700;">🧪 DEMO MODE</span>
           <div class="toggle-pill" id="demo-mode-pill"></div>
@@ -12873,11 +12869,6 @@ window.jarvis = window.joe = {
         }
         break;
 
-      case 'cross_verify_case':
-        if (typeof window.crossVerifyCase === 'function') {
-          window.crossVerifyCase();
-        }
-        break;
 
 
       case 'control_patrol':
@@ -12895,11 +12886,6 @@ window.jarvis = window.joe = {
         }
         break;
 
-      case 'predict_satellite_pass':
-        if (data && typeof window.predictNextSatellitePass === 'function') {
-          window.predictNextSatellitePass(Number(data.lat), Number(data.lon), data.label || 'SECTOR');
-        }
-        break;
 
       case 'jarvis_stream_chunk':
       case 'joe_stream_chunk':
@@ -16400,9 +16386,6 @@ function initCesiumGlobe() {
 
       if (tacticalData) {
         if (tacticalData.type === 'GROUND_MEDIA') {
-          if (typeof window.openGroundMediaCard === 'function') {
-            window.openGroundMediaCard(tacticalData);
-          }
         } else {
           window.inspectTarget(tacticalData);
           if (tacticalData.type === 'RADIO') {
@@ -16413,9 +16396,6 @@ function initCesiumGlobe() {
         }
       } else {
         // Clicking on empty terrain/sky dismisses the active inspection card
-        if (typeof window.closeGroundMediaCard === 'function') {
-          window.closeGroundMediaCard();
-        }
       }
     }, Cesium.ScreenSpaceEventType.LEFT_CLICK);
 
@@ -16424,19 +16404,11 @@ function initCesiumGlobe() {
     // Register per-frame callback so the floating card always follows the 3D pin
     // as the globe rotates / camera moves.
     viewer.scene.preRender.addEventListener(function() {
-      if (typeof window.updateAnchoredGroundMediaCallout === 'function') {
-        window.updateAnchoredGroundMediaCallout();
-      }
-      if (typeof window.updateAutoFloatingGroundMediaCards === 'function') {
-        window.updateAutoFloatingGroundMediaCards();
-      }
     });
 
-    // ── Dynamic Viewport Video Loader ─────────────────────────────────────────
-    // Whenever the camera comes to rest at ≤ 130 km altitude AND the viewport
-    // center has moved > 12 km from the last query, auto-fetch ground media for
-    // the new location so videos appear for ANY place the user navigates to.
-    window._lastGroundMediaQueryCenter = null;
+    // ── Viewport Sync ─────────────────────────────────────────────────────────
+    // When the camera comes to rest, report the viewport centre to the backend so
+    // JARVIS knows which location the operator is currently looking at.
     let _viewportMediaDebounce = null;
 
     scene.camera.moveEnd.addEventListener(() => {
@@ -16454,37 +16426,14 @@ function initCesiumGlobe() {
             try { window.pywebview.api.sync_active_viewport(lat, lon, altKm); } catch (syncErr) {}
           }
 
-          // Pins are strictly positioned from stored real coordinates; never recomputed on camera move.
-          if (typeof window.updateAutoFloatingGroundMediaCards === 'function') {
-            window.updateAutoFloatingGroundMediaCards();
-          }
         } catch (e) {}
       }, 300);
     });
 
-    // Dismiss media panel on Escape key
-    document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && typeof window.closeGroundMediaCard === 'function') {
-        window.closeGroundMediaCard();
-      }
-    });
-
-    // Dismiss media panel on click outside
-    document.addEventListener('pointerdown', (e) => {
-      const panel = document.getElementById('ground-media-dock-panel');
-      if (!panel || panel.style.display === 'none') return;
-      const cesiumCont = document.getElementById('cesiumContainer');
-      if (!panel.contains(e.target) && cesiumCont && !cesiumCont.contains(e.target)) {
-        if (typeof window.closeGroundMediaCard === 'function') {
-          window.closeGroundMediaCard();
-        }
-      }
-    });
-
-    // Initialize OSINT Intelligence Layers (Flight Radar, Radio Tuner, Weather Intel)
+    // Initialize map layers (traffic, radio, weather, seismic, thermal)
     initGlobeIntelligence(cesiumViewer);
 
-    console.log('[Cesium] God\'s Eye 3D World Terrain Viewer initialized successfully');
+    console.log('[Cesium] 3D World Terrain Viewer initialized successfully');
   } catch (e) {
     console.error('[Cesium] Viewer initialization error:', e);
   }

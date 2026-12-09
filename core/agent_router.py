@@ -493,15 +493,6 @@ class AgentRouter:
             )
             return True, f"Configuring tactical reminder protocol, {sal}.", task, "reminder_timer"
 
-        # ── 6.5 Case Cross-Verification ──────────────────
-        if any(kw in text_lower for kw in ["cross verify", "cross-verify", "verify case", "correlate case", "cross check case", "cross-check case", "check cross correlation"]):
-            task = self.task_manager.create_task(
-                type_="cross_verify_case",
-                title="Case Cross-Verification",
-                data={"query": text_strip}
-            )
-            return True, f"Cross-verifying active case telemetry against all intelligence records, {sal}.", task, "cross_verify_case"
-
         # ── 7.6 Area Annotation (AI Ability) ─────────────
         if any(kw in text_lower for kw in [
             "annotate this area", "annotate area", "mark this area", "highlight this area",
