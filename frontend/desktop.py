@@ -1960,29 +1960,6 @@ class JarvisAPI:
             if self._resolve_and_glide_location(text):
                 return
 
-            # Phase 5: Satellite Orbit Pass Prediction intent
-            sat_match = re.search(r'\b(?:satellite|iss|orbit(?:al)?)\s+(?:pass|transit|flyover|track|over)\s+(?:over\s+)?([a-zA-Z0-9\s,\.\-]{2,45})\b', text, re.IGNORECASE)
-            if not sat_match and any(kw in text.lower() for kw in ("satellite pass", "iss pass", "next pass over", "when will iss", "orbit pass")):
-                sat_match = re.search(r'\b(?:over|at|in|above)\s+([a-zA-Z0-9\s,\.\-]{2,45})\b', text, re.IGNORECASE)
-
-            if sat_match:
-                target_loc = sat_match.group(1).strip()
-                resolved = resolve_geospatial_coordinates(target_loc)
-                if resolved:
-                    lat, lon, matched_name = resolved
-                    print(f"[desktop] Satellite pass requested for {matched_name}. Triggering analytical orbital prediction...")
-                    self._emit("toggle_tactical_layer", {"layer": "space", "state": True})
-                    self._emit("glide_to_location", {"lat": lat, "lon": lon, "label": matched_name})
-                    self._emit("predict_satellite_pass", {"lat": lat, "lon": lon, "label": matched_name})
-                    self._emit("jarvis_play_sfx", {"effect": "target_lock"})
-                    sat_prompt = (
-                        f"[ORBITAL TELEMETRY: Sir requested the next satellite/ISS orbital pass over {matched_name} ({lat:.4f}°N, {lon:.4f}°E). "
-                        f"The analytical Keplerian orbital predictor has projected the ground track and visual horizon acquisition onto the 3D globe. "
-                        f"Address Sir directly as J.A.R.V.I.S. with crisp wit, reporting that the orbital tracking sensors are active and the next pass trajectory has been plotted.]\n"
-                        f"User Prompt: {text}"
-                    )
-                    self._run_ask(sat_prompt)
-                    return
             from core.agent_router import AgentRouter
             router = AgentRouter()
             is_fp, fp_ack, fp_task, fp_cat = router.route_fast_path(text, source=source)
