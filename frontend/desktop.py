@@ -32,6 +32,29 @@ mimetypes.add_type('model/gltf+json', '.gltf')
 import base64
 import hashlib
 import tempfile
+
+def _jarvis_mic_wav():
+    return os.path.join(tempfile.gettempdir(), "jarvis_mic_rec.wav")
+
+def _windows_mic_candidates(wav_path):
+    """Build ffmpeg DirectShow commands using the first audio device's alternative name."""
+    import subprocess as _sp
+    cmds = []
+    try:
+        r = _sp.run(["ffmpeg", "-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"],
+                    stdout=_sp.PIPE, stderr=_sp.STDOUT, timeout=10)
+        lines = r.stdout.decode("utf-8", errors="replace").splitlines()
+        for i, ln in enumerate(lines):
+            if ln.rstrip().endswith("(audio)"):
+                for nxt in lines[i + 1:i + 3]:
+                    m = re.search(r'Alternative name "([^"]+)"', nxt)
+                    if m:
+                        cmds.append(["ffmpeg", "-y", "-loglevel", "error", "-f", "dshow",
+                                     "-i", "audio=" + m.group(1), "-ar", "16000", "-ac", "1", wav_path])
+                        break
+    except Exception as e:
+        print(f"[desktop] dshow device detection failed: {e}")
+    return cmds
 import shutil
 import struct
 import wave
@@ -4028,26 +4051,29 @@ class JarvisAPI:
             print("[desktop] Push-to-talk activated during active TTS playback -> cancelling playback (barge-in).")
             self.cancel_playback()
 
-        wav_path = "/tmp/jarvis_mic_rec.wav"
+        wav_path = _jarvis_mic_wav()
         if os.path.exists(wav_path):
             try:
                 os.remove(wav_path)
             except Exception:
                 pass
 
-        candidates = [
-            ["arecord", "-D", "default", "-f", "S16_LE", "-r", "16000", "-c", "1", wav_path],
-            ["arecord", "-D", "plughw:1,0", "-f", "S16_LE", "-r", "16000", "-c", "1", wav_path],
-            ["ffmpeg", "-y", "-f", "alsa", "-i", "default", "-ar", "16000", "-ac", "1", wav_path],
-            ["ffmpeg", "-y", "-f", "pulse", "-i", "default", "-ar", "16000", "-ac", "1", wav_path],
-            ["rec", "-r", "16000", "-c", "1", wav_path],
-        ]
+        if os.name == "nt":
+            candidates = _windows_mic_candidates(wav_path)
+        else:
+            candidates = [
+                ["arecord", "-D", "default", "-f", "S16_LE", "-r", "16000", "-c", "1", wav_path],
+                ["arecord", "-D", "plughw:1,0", "-f", "S16_LE", "-r", "16000", "-c", "1", wav_path],
+                ["ffmpeg", "-y", "-f", "alsa", "-i", "default", "-ar", "16000", "-ac", "1", wav_path],
+                ["ffmpeg", "-y", "-f", "pulse", "-i", "default", "-ar", "16000", "-ac", "1", wav_path],
+                ["rec", "-r", "16000", "-c", "1", wav_path],
+            ]
 
         last_err = ""
         for cmd in candidates:
             try:
-                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                time.sleep(0.15)
+                proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                time.sleep(0.8 if os.name == 'nt' else 0.15)
                 if proc.poll() is None:
                     self._mic_proc = proc
                     self._mic_start_time = time.time()
@@ -4271,9 +4297,15 @@ class JarvisAPI:
                 time.sleep(1.2 - elapsed)
 
         try:
-            self._mic_proc.terminate()
+            if os.name == "nt":
+                try:
+                    self._mic_proc.stdin.write(b"q"); self._mic_proc.stdin.flush()
+                except Exception:
+                    self._mic_proc.terminate()
+            else:
+                self._mic_proc.terminate()
             try:
-                self._mic_proc.wait(timeout=1.5)
+                self._mic_proc.wait(timeout=3.0)
             except Exception:
                 self._mic_proc.kill()
         except Exception as e:
@@ -4283,7 +4315,7 @@ class JarvisAPI:
             self._ptt_active = False
             self._last_ptt_time = time.time()
 
-        wav_path = "/tmp/jarvis_mic_rec.wav"
+        wav_path = _jarvis_mic_wav()
         if not os.path.exists(wav_path) or os.path.getsize(wav_path) == 0:
             return {"success": False, "error": "No audio captured from microphone"}
 
@@ -4336,7 +4368,7 @@ class JarvisAPI:
         self._ptt_active = False
         self._ptt_was_barge_in = False
         self._last_ptt_time = time.time()
-        wav_path = "/tmp/jarvis_mic_rec.wav"
+        wav_path = _jarvis_mic_wav()
         if os.path.exists(wav_path):
             try:
                 os.remove(wav_path)
@@ -5624,12 +5656,3 @@ _active_api_instance: Optional[JarvisAPI] = None
 def get_active_api() -> Optional[JarvisAPI]:
     global _active_api_instance
     return _active_api_instance
-
-
-
-
-
-
-
-
-
