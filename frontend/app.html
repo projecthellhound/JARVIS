@@ -635,6 +635,42 @@
   #jarvis-knowledge-graph-container.ready {
     opacity: 1;
   }
+
+  /* Fluid orb canvas (replaces the 3D knowledge-graph orb) */
+  #jarvis-orb-canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: block;
+    pointer-events: none;
+  }
+  /* Orange screen-corner glow while the user or J.A.R.V.I.S. is speaking */
+  #jarvis-edge-glow {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: 9990;
+    opacity: 0;
+    transition: opacity 0.15s ease-out;
+    mix-blend-mode: screen;
+    background:
+      radial-gradient(ellipse 40% 52% at 0% 0%,   rgba(255, 135, 45, 0.55), rgba(255, 115, 32, 0.24) 28%, rgba(255, 100, 25, 0.07) 56%, transparent 80%),
+      radial-gradient(ellipse 40% 52% at 100% 0%, rgba(255, 135, 45, 0.55), rgba(255, 115, 32, 0.24) 28%, rgba(255, 100, 25, 0.07) 56%, transparent 80%),
+      radial-gradient(ellipse 40% 52% at 0% 100%, rgba(255, 135, 45, 0.55), rgba(255, 115, 32, 0.24) 28%, rgba(255, 100, 25, 0.07) 56%, transparent 80%),
+      radial-gradient(ellipse 40% 52% at 100% 100%, rgba(255, 135, 45, 0.55), rgba(255, 115, 32, 0.24) 28%, rgba(255, 100, 25, 0.07) 56%, transparent 80%);
+    box-shadow: inset 0 0 90px rgba(255, 120, 38, 0.24), inset 0 0 16px rgba(255, 165, 85, 0.20);
+  }
+  #jarvis-edge-glow.active {
+    animation: jarvisEdgeBreath 2.4s ease-in-out infinite;
+  }
+  @keyframes jarvisEdgeBreath {
+    0%, 100% { filter: brightness(0.9); }
+    50%      { filter: brightness(1.15); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    #jarvis-edge-glow.active { animation: none; }
+  }
   #jarvis-3d-kg-mount {
     width: 100%;
     height: 100%;
@@ -3412,11 +3448,11 @@ body.app-ready {
   transition: left 0.28s cubic-bezier(0.16, 1, 0.3, 1), bottom 0.28s ease, transform 0.28s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-/* When chat panel is collapsed, voice widget centers cleanly at the bottom below chevron launcher */
+/* When chat panel is collapsed, the mic docks beside the CHAT FEED launcher, clear of the orb */
 body.chat-panel-collapsed #gods-eye-bottom-dock {
-  left: 50% !important;
+  left: 160px !important;
   bottom: 24px !important;
-  transform: translateX(-50%) !important;
+  transform: none !important;
 }
 
 /* Hide duplicate text block and eq bars on Screen 2 HUD */
@@ -5025,6 +5061,7 @@ body.voiceos-mode #jarvis-hud-notch-wrapper {
 </nav>
 
 
+<div id="jarvis-edge-glow" aria-hidden="true"></div>
 <div id="shell">
 
   <!-- 3D KNOWLEDGE GRAPH INTERACTIVE FORCE-DIRECTED NETWORK (SCREEN 2) -->
@@ -5946,6 +5983,9 @@ let currentStreamingElem = null;
 let streamingBuffer = "";
 let speechPacingTimer = null;
 let revealedCharCount = 0;
+let nativeSpeechActive = false; // Python-side playback is speaking right now
+const SPEECH_CHARS_PER_SEC = 18; // average pace of J.A.R.V.I.S.'s voice
+const VOICE_WAIT_MS = 1500;      // longest the text waits for the voice to begin
 let pendingFinalAnswers = {};
 let isLlmDoneTurns = new Set();
 let audioFallbackWatchdog = null;
@@ -6321,7 +6361,13 @@ function startSpeechPacingLoop(tId) {
     clearInterval(speechPacingTimer);
     speechPacingTimer = null;
   }
+  let firstTextAt = 0;
+  let lastTick = performance.now();
+  let revealCarry = 0;
   speechPacingTimer = setInterval(() => {
+    const tickNow = performance.now();
+    const elapsedSec = Math.min(1, (tickNow - lastTick) / 1000);
+    lastTick = tickNow;
     if (!currentStreamingElem || Number(currentStreamingElem.dataset.turnId) !== Number(tId)) {
       clearInterval(speechPacingTimer);
       speechPacingTimer = null;
@@ -6339,7 +6385,8 @@ function startSpeechPacingLoop(tId) {
     const isAudioActive = Boolean(
       isPlayingJarvisQueue ||
       activePlayingChunkCount > 0 ||
-      hasReceivedAudioChunk
+      hasReceivedAudioChunk ||
+      nativeSpeechActive
     );
     if (jarvisHudState === 'thinking' && isAudioActive) {
       setHudState('speaking');
@@ -6348,7 +6395,7 @@ function startSpeechPacingLoop(tId) {
     const remainingChars = fullClean.length - revealedCharCount;
     if (remainingChars <= 0) {
       if (isLlmDoneTurns.has(Number(tId))) {
-        const stillPlaying = isPlayingJarvisQueue || activePlayingChunkCount > 0;
+        const stillPlaying = isPlayingJarvisQueue || activePlayingChunkCount > 0 || nativeSpeechActive;
         if (!stillPlaying && ttsSynthesisFinishedTurns.has(Number(tId))) {
           clearInterval(speechPacingTimer);
           speechPacingTimer = null;
@@ -6358,19 +6405,34 @@ function startSpeechPacingLoop(tId) {
       return;
     }
 
-    // Step calculation: synchronize character reveal to audio timeline
-    let charsToAdvance = 1;
-    const ctx = jarvisPcmContext;
-    if (isAudioActive && ctx && ctx.state === 'running') {
-      const audioTimeLeft = Math.max(0.25, jarvisPcmNextStartTime - ctx.currentTime);
-      const targetRate = Math.max(14, remainingChars / audioTimeLeft); // target chars/sec
-      charsToAdvance = Math.max(1, Math.min(22, Math.ceil(targetRate * 0.035)));
-    } else if (hasReceivedAudioChunk) {
-      charsToAdvance = 1;
-    } else {
-      // Paced typewriter before audio or for fast text (~25 chars/sec)
-      charsToAdvance = Math.max(1, Math.min(3, Math.ceil(remainingChars / 30)));
+    // Hold the text briefly so it starts together with the voice.
+    const synthesisDone = ttsSynthesisFinishedTurns.has(Number(tId));
+    if (!firstTextAt) firstTextAt = tickNow;
+    if (revealedCharCount === 0 && !isAudioActive && !window.isVoiceMuted && !synthesisDone &&
+        tickNow - firstTextAt < VOICE_WAIT_MS) {
+      return;
     }
+
+    // Reveal at the pace of the voice. While speech is still being generated the buffered audio
+    // covers only part of the text, so use the average pace; once it is complete, fit exactly.
+    let charsPerSec;
+    const ctx = jarvisPcmContext;
+    if (nativeSpeechActive) {
+      charsPerSec = SPEECH_CHARS_PER_SEC;
+    } else if (hasReceivedAudioChunk) {
+      if (synthesisDone && ctx && ctx.state === 'running') {
+        const audioTimeLeft = Math.max(0.1, jarvisPcmNextStartTime - ctx.currentTime);
+        charsPerSec = Math.max(8, Math.min(300, remainingChars / audioTimeLeft));
+      } else {
+        charsPerSec = activePlayingChunkCount > 0 ? SPEECH_CHARS_PER_SEC : 6;
+      }
+    } else {
+      charsPerSec = isLlmDoneTurns.has(Number(tId)) ? 120 : 60; // no voice for this text
+    }
+    revealCarry += charsPerSec * elapsedSec;
+    const charsToAdvance = Math.floor(revealCarry);
+    if (charsToAdvance < 1 && revealedCharCount > 0) return;
+    revealCarry -= charsToAdvance;
 
     if (revealedCharCount === 0) {
       const firstSpace = fullClean.indexOf(' ');
@@ -9616,6 +9678,515 @@ const JarvisKnowledgeGraph = {
 };
 window.JarvisKnowledgeGraph = JarvisKnowledgeGraph;
 
+/* ---------- J.A.R.V.I.S. Holographic Orb (replaces the 3D knowledge-graph orb) ----------
+   A single WebGL fragment-shader hologram: nested transparent gold shells of broken,
+   flickering lines, circuit blocks and sparkles around swirling core arcs, with a
+   particle-strand voice ribbon that swells with the voice. It reacts to audio energy
+   (mic while listening, TTS while speaking), and drives the orange screen-corner glow.
+   It keeps the public surface the rest of the app calls on window.JarvisKnowledgeGraph
+   (init, pause, resume, onStateChange, updateAudioEnergy, setData, fetchData, data). */
+const JarvisOrb = {
+  data: { nodes: [], links: [] },
+  graph: null,
+  focusedNode: null,
+  isNodeDragging: false,
+  isPaused: false,
+  container: null,
+  canvas: null,
+  gl: null,
+  _prog: null,
+  _u: {},
+  _raf: null,
+  _initialized: false,
+  _state: 'idle',
+  _energyTarget: 0,
+  _holdUntil: 0,
+  _nativeSpeaking: false,
+  _holdTimer: null,
+  _energy: 0,
+  _active: 0,
+  _flow: 0,
+  _last: 0,
+  _edgeEl: null,
+
+  _vert: `
+attribute vec2 aPos;
+void main() { gl_Position = vec4(aPos, 0.0, 1.0); }`,
+
+  _frag: `
+precision highp float;
+uniform vec2  uRes;
+uniform float uFlow;     // motion phase (speeds up with energy)
+uniform float uClock;    // wall clock seconds
+uniform float uEnergy;   // 0..1 smoothed audio energy
+uniform float uActive;   // 0..1 conversation presence
+uniform float uRadius;   // radius of the outer ring in px
+
+#define PI  3.14159265
+#define TAU 6.28318531
+
+// Layer radii, as fractions of the outer ring
+#define R_OUT  1.000
+#define R_IN   0.857
+#define R_MID  0.480
+#define R_CORE 0.304
+
+float px;   // one screen pixel, in ring units
+float lw;   // base line width
+float amp;  // how far the ribbon crumples
+
+float h21(vec2 p) {
+  p = fract(p * vec2(123.34, 456.21));
+  p += dot(p, p + 45.32);
+  return fract(p.x * p.y);
+}
+vec2 h22(vec2 p) { float n = h21(p); return vec2(n, h21(p + n + 17.3)); }
+
+// crisp filament
+float line(float d, float w) { return 1.0 - smoothstep(0.0, w, d); }
+// light bleeding off a filament
+float bloom(float d, float w) { return exp(-(d * d) / (w * w)); }
+float tri(float x) { return asin(sin(x) * 0.985) * 0.6366; }
+
+// Folded-cloth displacement around the ring (whole harmonics only, so it closes up)
+float cloth(float a, float ph) {
+  return 0.22 * sin(a * 3.0 + uFlow * 0.50 + ph)
+       + 0.30 * tri(a * 7.0 - uFlow * 0.65 + ph * 2.1)
+       + 0.27 * tri(a * 11.0 + uFlow * 0.45 + ph * 3.3)
+       + 0.15 * tri(a * 17.0 - uFlow * 0.80 + ph * 1.3);
+}
+
+// Slow swell that never stops, so the ring is alive even in silence
+float swell(float a, float ph) {
+  return 0.50 * sin(a * 2.0 + uFlow * 0.55 + ph)
+       + 0.32 * sin(a * 3.0 - uFlow * 0.80 + ph * 1.7)
+       + 0.24 * sin(a * 5.0 + uFlow * 1.05 + ph * 2.3);
+}
+float fold(float a, float ph) { return 0.024 * swell(a, ph) + amp * cloth(a, ph); }
+
+// Gyroscope tilt: each layer leans on its own slowly turning axis
+vec2 gimbal(vec2 p, float axis, float lean) {
+  float c = cos(axis), s = sin(axis);
+  vec2 q = vec2(c * p.x + s * p.y, -s * p.x + c * p.y);
+  q.y /= cos(lean);
+  q *= 1.0 + 0.16 * sin(lean) * q.y;            // slight perspective: near side swings larger
+  return vec2(c * q.x - s * q.y, s * q.x + c * q.y);
+}
+// Spark of light running round a ring, with a fading tail
+float comet(float turn, float speed, float offs, float tail) {
+  float behind = fract((uFlow * abs(speed) + offs) - turn * sign(speed));
+  float ahead = 1.0 - behind;                   // soft rounded nose instead of a hard edge
+  return max(exp(-behind * tail) * smoothstep(0.0, 0.012, behind + 0.012), exp(-ahead * ahead * 2600.0));
+}
+
+// The four edges of the twin ribbon: x,y = outer ribbon (outside, inside), z,w = inner ribbon
+vec4 edges(float a) {
+  float diag = pow(abs(sin(a * 2.0 - uFlow * 0.16)), 2.0);   // ribbons part on the diagonals
+  float c1 = fold(a, 0.0);
+  float c2 = fold(a, 1.1);
+  float c3 = fold(a, 2.4);
+  float o  = R_OUT + c1;
+  float i  = R_IN  + 0.55 * c1 + 0.45 * c3;
+  float oi = i + 0.058 * diag + 0.75 * c2;
+  float io = i + 0.022 * diag + 0.45 * c3;
+  return vec4(o, oi, io, i);
+}
+
+// Particles woven into a ribbon: cells follow the cloth, so dots travel with every fold
+float weave(float turn, float v, float r, float width, float cols, float rows, float seed, float bias) {
+  vec2 g = vec2(turn * cols, v * rows);
+  vec2 c = floor(g);
+  c.x = mod(c.x, cols);
+  c.y = mod(c.y, 512.0);
+  vec2 rnd = h22(c + seed * 19.0);
+  vec2 o = 0.22 + 0.56 * rnd;
+  vec2 d = (fract(g) - o) * vec2(TAU * r / cols, width / rows);
+  float keep = step(1.0 - bias, h21(c + seed * 7.7));
+  float tw = 0.55 + 0.45 * sin(uClock * (1.0 + rnd.x * 3.0) + rnd.y * 40.0);
+  float size = lw * (0.55 + 0.65 * rnd.y);
+  return (1.0 - smoothstep(size * 0.35, size * 1.25, length(d))) * keep * tw;
+}
+
+// Triangulated network wrapped on the core sphere
+vec2 node(vec2 id) {
+  vec2 j = (h22(vec2(mod(id.x, 64.0), id.y)) - 0.5) * 0.46;
+  vec2 k = id + j;
+  return vec2(k.x + k.y * 0.5, k.y * 0.8660);
+}
+float seg(vec2 p, vec2 a, vec2 b) {
+  vec2 pa = p - a, ba = b - a;
+  return length(pa - ba * clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0));
+}
+vec2 network(vec2 p, float rr) {
+  float bulge = asin(min(rr, 0.999)) / max(rr, 1e-3);
+  float scale = 4.6;
+  vec2 q = p * bulge * scale + vec2(mod(uFlow * 0.85, 64.0), 1.6 * sin(uFlow * 0.17));
+  float limb = sqrt(max(1.0 - rr * rr, 0.0));
+  float w = lw / R_CORE * scale;                       // line width in lattice units
+  vec2 base = floor(vec2(q.x - q.y * 0.57735, q.y / 0.8660));
+  float dl = 9.0, pts = 0.0;
+  float sig = pow(0.5 + 0.5 * sin(q.x * 0.9 + q.y * 1.5 + 2.0 * sin(q.y * 0.7) - uClock * 2.6), 6.0);  // thought running through the net
+  for (int y = -1; y <= 2; y++) {
+    for (int x = -1; x <= 2; x++) {
+      vec2 id = base + vec2(float(x), float(y));
+      vec2 n = node(id);
+      dl = min(dl, seg(q, n, node(id + vec2(1.0, 0.0))));
+      dl = min(dl, seg(q, n, node(id + vec2(0.0, 1.0))));
+      dl = min(dl, seg(q, n, node(id + vec2(-1.0, 1.0))));
+      float h = h21(vec2(mod(id.x, 64.0), id.y) + 3.7);
+      float big = step(0.90, h);
+      float dn = length(q - n);
+      float tw = 0.7 + 0.3 * sin(uClock * (1.0 + h * 3.0) + h * 50.0);
+      pts += (1.0 - smoothstep(w * 0.7, w * (1.7 + big * 0.9), dn)) * tw
+           + big * exp(-dn * dn * 60.0) * (0.45 + 0.9 * uEnergy);
+    }
+  }
+  return vec2(line(dl, w * 0.95) * (0.35 + 0.65 * limb) * (0.75 + 1.7 * sig), pts * (0.85 + 1.1 * sig));
+}
+
+void main() {
+  px = 1.0 / uRadius;
+  lw = max(px * 1.35, 0.0034);
+  vec2 p = (gl_FragCoord.xy - 0.5 * uRes) / uRadius;
+  float r = length(p);
+  if (r > 1.9) { gl_FragColor = vec4(0.0); return; }
+  float E = uEnergy;
+  vec2 pRing = gimbal(p, uFlow * 0.23, 0.20 + 0.06 * sin(uFlow * 0.31));
+  vec2 pMid  = gimbal(p, 1.3 - uFlow * 0.37, 0.40 + 0.12 * sin(uFlow * 0.43));
+  vec2 pCore = p;
+  float r0 = r;
+  p = pRing; r = length(p);
+  float a = atan(p.y, p.x);
+  float turn = a / TAU + 0.5;
+  amp = uActive * 0.012 + 0.085 * smoothstep(0.02, 0.75, E);
+  // The voice leaves the core and lights each layer in turn on its way out
+  float wave = 0.5 + 0.5 * sin(uClock * 6.0 - r * 9.0);
+  float live = E * (0.65 + 0.7 * wave);
+  // Heartbeat: every few seconds a ring of light leaves the core and washes over the layers
+  float hb = fract(uClock / 4.2);
+  float front = hb * 1.45;
+  float beat = exp(-pow((r0 - front) / 0.085, 2.0)) * smoothstep(0.0, 0.10, hb) * (1.0 - hb * 0.55);
+  live += beat * 0.42;
+  float gain = 0.80 + 0.22 * uActive + 1.15 * live;    // shared by every layer
+
+  float I = 0.0;     // filaments and particles
+  float G = 0.0;     // soft light
+
+  // ---- 1. Twin particle ribbon ---------------------------------------------
+  if (r > 0.66 && r < 1.34) {
+    vec4 e  = edges(a);
+    vec4 de = (edges(a + 0.004) - e) / 0.004;
+    vec4 slope = 1.0 / sqrt(1.0 + de * de / (r * r));
+    vec4 d = abs(vec4(r) - e) * slope;
+
+    I += line(d.x, lw * 1.25) * 1.15 + line(d.w, lw * 1.15) * 0.95;
+    I += line(d.y, lw) * 0.38 + line(d.z, lw) * 0.45;
+    G += (bloom(d.x, 0.020) + 0.8 * bloom(d.w, 0.017)) * (0.16 + 0.55 * live);
+    G += (bloom(d.x, 0.075) + bloom(d.w, 0.065)) * (0.03 + 0.24 * live);
+
+    float k1 = comet(turn,  0.075, 0.00, 9.0) + comet(turn, 0.075, 0.50, 9.0);
+    float k2 = comet(turn, -0.105, 0.20, 11.0) + comet(turn, -0.105, 0.62, 18.0);
+    I += line(d.x, lw * 1.7) * k1 * 0.95 + line(d.w, lw * 1.6) * k2 * 0.95;
+    G += bloom(d.x, 0.030) * k1 * 0.42 + bloom(d.w, 0.026) * k2 * 0.38;
+    float s1 = turn + uFlow * 0.0105, s2 = turn - uFlow * 0.0075, s3 = turn + uFlow * 0.0190;
+
+    // outer ribbon: dense at the rim, thinning inward
+    float lo = min(e.x, e.y), wd = max(abs(e.x - e.y), 0.004);
+    float v = (r - lo) / wd;
+    if (v > 0.0 && v < 1.0) {
+      float dens = mix(0.42, 0.95, pow(v, 1.6));
+      I += weave(s1, v, r, wd, 460.0, 11.0, 1.0, dens) * 0.85;
+      I += weave(s2, v, r, wd, 610.0, 15.0, 2.0, dens * 0.8) * 0.55;
+      I += weave(s3, v, r, wd, 330.0, 8.0, 3.0, 0.35) * 0.9;
+      G += 0.035 + 0.13 * live;
+    }
+    // inner ribbon: a narrow sliver, brighter where it folds
+    lo = min(e.z, e.w); wd = max(abs(e.z - e.w), 0.003);
+    v = (r - lo) / wd;
+    if (v > 0.0 && v < 1.0) {
+      I += weave(s2 - uFlow * 0.008, v, r, wd, 520.0, 4.0, 4.0, 0.85) * 0.75;
+      G += 0.06 + 0.16 * live;
+    }
+    // loose dust shed on both sides
+    float outD = max(r - e.x, 0.0), inD = max(e.w - r, 0.0);
+    float shed = r > e.x ? exp(-outD * (26.0 - 10.0 * E)) : (r < e.w ? exp(-inD * 20.0) * 0.75 : 0.0);
+    I += weave(s1, r + (r > e.x ? -1.0 : 1.0) * mod(uFlow * 0.030, 7.7575758), r, 1.0, 420.0, 66.0, 5.0, shed * 0.55) * 0.7;
+  }
+
+  // ---- 2. Middle rings and the drifting veil --------------------------------
+  p = pMid; r = length(p);
+  a = atan(p.y, p.x);
+  turn = a / TAU + 0.5;
+  if (r > 0.30 && r < 0.86) {
+    float mAmp = 0.0015 + 0.016 * E;
+    float rm = R_MID + mAmp * cloth(a, 4.0);
+    float sweep = 0.55 + 0.45 * sin(a * 2.0 - uFlow * 0.9 + 0.8);
+    float dm = abs(r - rm);
+    I += line(dm, lw) * (0.30 + 0.32 * sweep);
+    G += bloom(dm, 0.018) * (0.07 + 0.50 * live) + bloom(dm, 0.06) * (0.02 + 0.20 * live);
+    float km = comet(turn, 0.16, 0.0, 6.0) + comet(turn, 0.16, 0.5, 6.0);
+    I += line(dm, lw * 1.5) * km * 0.75;
+    G += bloom(dm, 0.024) * km * 0.32;
+    for (int k = 0; k < 4; k++) {                       // echoes, forever expanding and fading
+      float life = fract(uFlow * 0.085 + float(k) * 0.25);
+      float de2 = abs(r - (R_MID + 0.012 + 0.30 * life));
+      float fade = smoothstep(0.0, 0.12, life) * pow(1.0 - life, 1.6);
+      I += line(de2, lw * 1.3) * 0.26 * fade * (0.65 + 0.35 * sin(a * 2.0 + float(k) * 2.0 + uFlow * 0.5)) * (1.0 + 2.0 * E);
+      G += bloom(de2, 0.014) * (0.03 + 0.24 * live) * fade;
+    }
+    float veil = 0.0;                                   // translucent folds between core and ring
+    float prev = 0.0;
+    for (int k = 0; k < 4; k++) {
+      float fk = float(k);
+      float sw = 0.026 + 0.006 * sin(uFlow * 0.6 + fk) + 0.020 * E;
+      float rv = 0.418 + sw * sin(a * (3.0 + fk) + uFlow * (0.55 + 0.17 * fk) + fk * 1.9)
+                       + 0.012 * tri(a * (7.0 + fk) - uFlow * 0.7 + fk);
+      veil += line(abs(r - rv), lw * 1.2) * (0.16 + 0.10 * sin(a * 3.0 + fk * 2.2 + uFlow * 0.3));
+      if (k > 0) veil += step(min(prev, rv), r) * step(r, max(prev, rv)) * 0.022;
+      prev = rv;
+    }
+    I += veil * (1.0 + 1.3 * E);
+  }
+
+  // ---- 3. Core: the networked sphere ----------------------------------------
+  p = pCore; r = r0;
+  a = atan(p.y, p.x);
+  turn = a / TAU + 0.5;
+  float thump = exp(-hb * 7.0) * smoothstep(0.0, 0.05, hb);
+  float rc = R_CORE * (1.0 + 0.035 * E + 0.010 * sin(uClock * 1.1) + 0.022 * thump);
+  float dc = abs(r - rc);
+  I += line(dc, lw * 1.3) * 1.15;
+  G += bloom(dc, 0.016) * (0.20 + 0.60 * live) + bloom(dc, 0.055) * (0.05 + 0.32 * live);
+  if (r < rc) {
+    float rr = r / rc;
+    vec2 n = network(p / rc, rr);
+    I += n.x * 0.30 + n.y * 0.85;
+    G += pow(rr, 5.0) * 0.07 + exp(-rr * rr * 3.0) * (0.015 + 0.24 * live);
+    I += weave(turn - uFlow * 0.02, r, r, 1.0, 150.0, 80.0, 6.0, pow(rr, 6.0) * 0.5) * 0.6;
+  } else if (r < rc + 0.12) {
+    I += weave(turn + uFlow * 0.025, r - mod(uFlow * 0.035, 6.4), r, 1.0, 190.0, 80.0, 7.0, exp(-(r - rc) * 34.0) * 0.6) * 0.6;
+  }
+
+  // ---- 4. Atmosphere --------------------------------------------------------
+  float inside = 1.0 - smoothstep(0.55, 1.05, r);
+  float air = inside * (0.016 + 0.055 * live) + exp(-pow((r - 0.93) * 3.2, 2.0)) * (0.014 + 0.085 * live);
+  air *= 0.85 + 0.15 * sin(a - 2.4);
+
+  // Colour: burnt amber in the shadows, mild orange filaments, peach at the hottest points
+  vec3 deep   = vec3(0.86, 0.29, 0.05);
+  vec3 orange = vec3(1.00, 0.47, 0.13);
+  vec3 peach  = vec3(1.00, 0.72, 0.46);
+  I *= gain;
+  vec3 col = mix(deep, orange, smoothstep(0.05, 0.60, I)) * I;
+  col += peach * smoothstep(0.85, 2.2, I) * 0.40;
+  col += mix(deep, orange, 0.60) * G + deep * air;
+  col = 1.0 - exp(-col * 1.55);
+  float alpha = clamp(max(col.r, max(col.g, col.b)), 0.0, 1.0);
+  gl_FragColor = vec4(col, alpha);
+}`,
+
+  init() {
+    if (this._initialized) return;
+    this.container = document.getElementById('jarvis-knowledge-graph-container');
+    if (!this.container) return;
+    this._initialized = true;
+
+    const mount = document.getElementById('jarvis-3d-kg-mount');
+    if (mount) mount.style.display = 'none';
+
+    this.canvas = document.createElement('canvas');
+    this.canvas.id = 'jarvis-orb-canvas';
+    this.container.appendChild(this.canvas);
+    this._edgeEl = document.getElementById('jarvis-edge-glow');
+
+    const gl = this.canvas.getContext('webgl', { alpha: true, premultipliedAlpha: true, antialias: false })
+            || this.canvas.getContext('experimental-webgl');
+    if (!gl) { console.warn('[JarvisOrb] WebGL unavailable.'); return; }
+    this.gl = gl;
+
+    const compile = (type, src) => {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+        console.error('[JarvisOrb] shader error:', gl.getShaderInfoLog(s));
+      }
+      return s;
+    };
+    const prog = gl.createProgram();
+    gl.attachShader(prog, compile(gl.VERTEX_SHADER, this._vert));
+    gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, this._frag));
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      console.error('[JarvisOrb] link error:', gl.getProgramInfoLog(prog));
+      return;
+    }
+    gl.useProgram(prog);
+    this._prog = prog;
+
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]), gl.STATIC_DRAW);
+    const loc = gl.getAttribLocation(prog, 'aPos');
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+
+    ['uRes', 'uFlow', 'uClock', 'uEnergy', 'uActive', 'uRadius'].forEach(n => {
+      this._u[n] = gl.getUniformLocation(prog, n);
+    });
+
+    this._onResize = () => this.resize();
+    window.addEventListener('resize', this._onResize);
+    this.resize();
+
+    if (!this.data || !this.data.nodes || this.data.nodes.length === 0) {
+      try { this.data = generateDefaultData(); } catch (_) {}
+    }
+
+    this.container.style.display = 'block';
+    requestAnimationFrame(() => this.container.classList.add('ready'));
+    this._last = performance.now();
+    this._loop = this._loop.bind(this);
+    this._raf = requestAnimationFrame(this._loop);
+  },
+
+  resize() {
+    if (!this.canvas || !this.gl) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    const w = this.container.clientWidth || window.innerWidth;
+    const h = this.container.clientHeight || window.innerHeight;
+    this.canvas.width = Math.max(1, Math.round(w * dpr));
+    this.canvas.height = Math.max(1, Math.round(h * dpr));
+    this.gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+  },
+
+  _loop(now) {
+    this._raf = null;
+    if (this.isPaused || document.hidden || !this.gl) return;
+    const dt = Math.min(0.05, Math.max(0, (now - this._last) / 1000));
+    this._last = now;
+
+    // When the HUD audio loop has stopped (idle), let the energy settle on its own.
+    if (typeof _audioLoopRunning !== 'undefined' && !_audioLoopRunning) this._energyTarget *= 0.9;
+    const k = this._energyTarget > this._energy ? 0.25 : 0.07;
+    this._energy += (this._energyTarget - this._energy) * k;
+    const activeTarget = this._inConversation() ? 1 : 0;
+    this._updateEdgeGlow();
+    this._active += (activeTarget - this._active) * 0.06;
+
+    this._flow += dt * (1.0 + this._energy * 1.8 + this._active * 0.3);
+
+    const gl = this.gl;
+    const W = this.canvas.width, H = this.canvas.height;
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.uniform2f(this._u.uRes, W, H);
+    gl.uniform1f(this._u.uFlow, this._flow);
+    gl.uniform1f(this._u.uClock, now / 1000);
+    gl.uniform1f(this._u.uEnergy, this._energy);
+    gl.uniform1f(this._u.uActive, this._active);
+    gl.uniform1f(this._u.uRadius, Math.min(W, H) * 0.385);
+    gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+    this._raf = requestAnimationFrame(this._loop);
+  },
+
+  // Voice states: someone is talking right now (drives the live audio reaction).
+  _isVoiceState() {
+    const s = this._state;
+    return this._nativeSpeaking || s === 'listening' || s === 'followup_listening' || s === 'speaking';
+  },
+
+  // Native (Python-side) playback: other UI timers may drop the HUD to idle mid-sentence,
+  // so the orb keeps its own flag and stays lit until the backend says the speech ended.
+  setNativeSpeaking(on) {
+    this._nativeSpeaking = !!on;
+    if (!on) this._holdUntil = Math.max(this._holdUntil, performance.now() + 2500);
+    clearTimeout(this._holdTimer);
+    this._holdTimer = setTimeout(() => this._updateEdgeGlow(), 2600);
+    this._updateEdgeGlow();
+  },
+
+  // Conversation: any non-idle state, plus a short hold after it ends, so the glow stays
+  // on through thinking and the brief idle gaps between turns instead of flickering.
+  _inConversation() {
+    const s = this._state;
+    if (this._nativeSpeaking) return true;
+    if (s && s !== 'idle' && s !== 'mic_off' && s !== 'muted') return true;
+    return performance.now() < this._holdUntil;
+  },
+
+  _updateEdgeGlow() {
+    if (!this._edgeEl) this._edgeEl = document.getElementById('jarvis-edge-glow');
+    const el = this._edgeEl;
+    if (!el) return;
+    const on = this._inConversation();
+    let level = 0;
+    if (on) {
+      level = this._isVoiceState()
+        ? 0.55 + 0.45 * Math.min(1, this._energyTarget * 1.6)
+        : 0.5;   // thinking / between turns: steady glow
+    }
+    el.style.opacity = level.toFixed(3);
+    el.classList.toggle('active', on);
+  },
+
+  onStateChange(state) {
+    const was = this._state;
+    this._state = state;
+    if (state === 'idle' && was && was !== 'idle') {
+      this._holdUntil = performance.now() + 2500;
+      clearTimeout(this._holdTimer);
+      this._holdTimer = setTimeout(() => this._updateEdgeGlow(), 2600);
+    } else if (state !== 'idle') {
+      this._holdUntil = 0;
+    }
+    this._updateEdgeGlow();
+  },
+
+  updateAudioEnergy(energy) {
+    // Raw (ungated) energy: the orb glows for the user's voice as well as for J.A.R.V.I.S.
+    const raw = Math.min(1, Math.max(0, (energy || 0) / 255));
+    this._energyTarget = this._isVoiceState() ? raw : (this._inConversation() ? raw * 0.5 : raw * 0.15);
+    this._updateEdgeGlow();
+  },
+
+  pause() {
+    if (this.isPaused) return;
+    this.isPaused = true;
+    if (this._raf) { cancelAnimationFrame(this._raf); this._raf = null; }
+    if (this.container) {
+      this.container.classList.remove('ready');
+      this.container.style.display = 'none';
+    }
+  },
+
+  resume() {
+    if (!this._initialized) { this.init(); return; }
+    if (!this.isPaused) return;
+    this.isPaused = false;
+    if (this.container) {
+      this.container.style.display = 'block';
+      requestAnimationFrame(() => this.container.classList.add('ready'));
+    }
+    this.resize();
+    this._last = performance.now();
+    if (!this._raf) this._raf = requestAnimationFrame(this._loop);
+  },
+
+  setData(data) { if (data) this.data = data; },
+  async fetchData() {
+    if (!this.data || !this.data.nodes || this.data.nodes.length === 0) {
+      try { this.data = generateDefaultData(); } catch (_) {}
+    }
+  },
+  focusNode() {},
+  resetCamera() {},
+  startAudioTick() {}
+};
+window.JarvisOrb = JarvisOrb;
+window.JarvisKnowledgeGraph = JarvisOrb;
+
 function initJarvisHud() {
   if (window.JarvisKnowledgeGraph) {
     window.JarvisKnowledgeGraph.init();
@@ -9762,12 +10333,21 @@ function updateJarvisAudioLoop() {
   }
 
   // Real audio frequency reactive energy for TTS speech & microphone input
+  let ttsAvg = -1;
   if (jarvisHudState === 'speaking' && window.ttsAnalyser && window.ttsDataArray) {
+    // Speech energy lives in the lower bins; average those so the level tracks his voice
     window.ttsAnalyser.getByteFrequencyData(window.ttsDataArray);
+    const bins = Math.min(64, window.ttsDataArray.length);
     let sum = 0;
-    for (let i = 0; i < window.ttsDataArray.length; i++) sum += window.ttsDataArray[i];
-    const avg = sum / window.ttsDataArray.length;
-    jarvisAudioEnergy = Math.max(16, avg * 1.8);
+    for (let i = 2; i < bins; i++) sum += window.ttsDataArray[i];
+    ttsAvg = sum / (bins - 2);
+  }
+  if (ttsAvg > 3) {
+    jarvisAudioEnergy = Math.min(255, 30 + ttsAvg * 2.2);
+  } else if ((jarvisHudState === 'listening' || jarvisHudState === 'followup_listening') &&
+             typeof window.jarvisMicLevel === 'number' && Date.now() - (window.jarvisMicLevelAt || 0) < 500) {
+    // Live level of the user's voice, from the desktop app's native microphone stream
+    jarvisAudioEnergy = 10 + window.jarvisMicLevel * 245;
   } else if (jarvisHudState === 'listening' && audioAnalyser && audioDataArray) {
     audioAnalyser.getByteFrequencyData(audioDataArray);
     let sum = 0;
@@ -9785,6 +10365,9 @@ function updateJarvisAudioLoop() {
     jarvisAudioEnergy = 75 + Math.sin(Date.now() / 40) * 40;
   } else if (jarvisHudState === 'interrupted') {
     jarvisAudioEnergy = 110 + Math.sin(Date.now() / 20) * 40;
+  } else if (window.JarvisOrb && window.JarvisOrb._nativeSpeaking) {
+    // Native playback still running after another timer dropped the HUD to idle
+    jarvisAudioEnergy = Math.max(jarvisAudioEnergy * 0.92, 55 + Math.sin(Date.now() / 40) * 40 + Math.random() * 30);
   } else {
     jarvisAudioEnergy = 8 + Math.sin(Date.now() / 800) * 4;
   }
@@ -10829,6 +11412,16 @@ function enqueueJarvisPcmChunk(audioB64, sampleRate, text, turnId) {
     const source = ctx.createBufferSource();
     source.buffer = buffer;
     source.connect(ctx.destination);
+    // Tap J.A.R.V.I.S.'s voice so the HUD orb glows with the real loudness of his speech
+    if (!window.ttsAnalyser || window._ttsAnalyserCtx !== ctx) {
+      const an = ctx.createAnalyser();
+      an.fftSize = 512;
+      an.smoothingTimeConstant = 0.55;
+      window.ttsAnalyser = an;
+      window.ttsDataArray = new Uint8Array(an.frequencyBinCount);
+      window._ttsAnalyserCtx = ctx;
+    }
+    try { source.connect(window.ttsAnalyser); } catch (e) {}
     const now = ctx.currentTime;
     // Keep chunks ordered; pre-buffer initial chunk or underruns by 180ms to prevent stuttering
     const isUnderRun = (activePlayingChunkCount === 0 || now >= jarvisPcmNextStartTime);
@@ -12945,7 +13538,7 @@ window.jarvis = window.joe = {
             if (activeJarvisTtsTurn === ansTurn && currentStreamingElem) {
               const ctx = jarvisPcmContext;
               const hasActivePlayback = ctx && (activePlayingChunkCount > 0 || (ctx.currentTime < jarvisPcmNextStartTime));
-              if (!hasActivePlayback) {
+              if (!hasActivePlayback && !nativeSpeechActive) {
                 console.log('[JarvisAudio] Audio watchdog triggered: finalizing answer after timeout');
                 finalizeStreamingAnswer(data?.text || streamingBuffer, ansTurn);
                 setHudState('idle');
@@ -13004,6 +13597,31 @@ window.jarvis = window.joe = {
           } else if (typeof window.setVoiceOsMode === 'function') {
             window.setVoiceOsMode(data.active, data.mode);
           }
+        }
+        break;
+
+      case 'jarvis_native_speech_start':
+        // J.A.R.V.I.S. is speaking through native playback (agents, confirmations, reminders)
+        nativeSpeechActive = true;
+        if (window.JarvisOrb) window.JarvisOrb.setNativeSpeaking(true);
+        setHudState('speaking');
+        break;
+
+      case 'jarvis_native_speech_end':
+        nativeSpeechActive = false;
+        if (isLlmDoneTurns.has(Number(activeJarvisTtsTurn)) && !hasReceivedAudioChunk) {
+          // This answer was voiced natively, so nothing more is coming: reveal the rest and finish.
+          ttsSynthesisFinishedTurns.add(Number(activeJarvisTtsTurn));
+          if (currentStreamingElem && !speechPacingTimer) startSpeechPacingLoop(Number(activeJarvisTtsTurn));
+        }
+        if (window.JarvisOrb) window.JarvisOrb.setNativeSpeaking(false);
+        if (jarvisHudState === 'speaking') setHudState('idle');
+        break;
+
+      case 'jarvis_mic_level':
+        if (data && typeof data.level === 'number') {
+          window.jarvisMicLevel = data.level;
+          window.jarvisMicLevelAt = Date.now();
         }
         break;
 

@@ -1068,6 +1068,10 @@ class JarvisAPI:
         self._agent_bridge = None
         self._init_agent_bridge()
 
+        # The first self-check loads heavy modules; do it now so the first reply doesn't wait for it.
+        from narrative.jarvis_voice import _live_self_knowledge
+        threading.Thread(target=_live_self_knowledge, daemon=True, name="self-check-warmup").start()
+
         # Async Background Initialization for Instant App Launch (<0.2s)
         self._wake_engine = None
         threading.Thread(target=self._async_init_wake_engine, daemon=True).start()
@@ -1077,8 +1081,7 @@ class JarvisAPI:
         try:
             from core.agents.desktop_bridge import AgentBridge
             self._agent_bridge = AgentBridge(
-                speak_fn=self._speak_and_suppress_echo,
-                display_fn=self._display_agent_line,
+                speak_fn=self._speak_agent_line,
                 is_busy_fn=self._agent_tts_busy,
                 salutation_fn=lambda: JarvisMemory().get_salutation(),
             ).start()
@@ -1107,6 +1110,28 @@ class JarvisAPI:
         self._emit("jarvis_stream_start", {"turn_id": t_id})
         self._emit("jarvis_stream_chunk", {"chunk": text, "turn_id": t_id})
         self._emit("jarvis_answer", {"text": text, "mode": "agent", "turn_id": t_id})
+
+    def _speak_agent_line(self, text: str):
+        """Speak an agent line and show it in the chat at the moment the voice starts."""
+        lock = threading.Lock()
+        shown = [False]
+
+        def show():
+            with lock:
+                if shown[0]:
+                    return
+                shown[0] = True
+            self._display_agent_line(text)
+
+        # Slow or failed speech must never hold the text back for long.
+        fallback = threading.Timer(2.5, show)
+        fallback.daemon = True
+        fallback.start()
+        try:
+            self._speak_and_suppress_echo(text, on_start=show)
+        finally:
+            fallback.cancel()
+            show()
 
     def _try_agent_dispatch(self, text: str, source: str = "typed") -> bool:
         """Offer the request to the agents first. True means agents (or a yes/no) handled it."""
@@ -1158,6 +1183,7 @@ class JarvisAPI:
 
     def _on_shared_audio_chunk(self, chunk: bytes):
         """Unified audio capture callback fed directly from WakeWordEngine's active PyAudio stream."""
+        self._update_mic_level(chunk)
         try:
             self._shared_audio_queue.put_nowait(chunk)
         except queue.Full:
@@ -1166,6 +1192,37 @@ class JarvisAPI:
                 self._shared_audio_queue.put_nowait(chunk)
             except Exception:
                 pass
+
+    def _update_mic_level(self, chunk: bytes):
+        """Track the live microphone loudness (0..1) so the HUD orb can react to the user's voice."""
+        try:
+            import numpy as np
+            samples = np.frombuffer(chunk, dtype=np.int16).astype(np.float32)
+            rms = float(np.sqrt(np.mean(samples * samples))) if samples.size else 0.0
+        except Exception:
+            return
+        self._mic_level = min(1.0, max(0.0, (rms - 200.0) / 3000.0)) ** 0.7
+        self._mic_level_at = time.time()
+        if getattr(self, '_mic_level_thread', None) is None:
+            self._mic_level_thread = threading.Thread(
+                target=self._mic_level_pump, daemon=True, name="mic-level-pump")
+            self._mic_level_thread.start()
+
+    def _mic_level_pump(self):
+        """Send the mic level to the UI ~15 times a second, only while it is changing."""
+        last = 0.0
+        while True:
+            time.sleep(1.0 / 15.0)
+            level = getattr(self, '_mic_level', 0.0)
+            if time.time() - getattr(self, '_mic_level_at', 0.0) > 0.3:
+                level = 0.0  # stream paused (muted) or stalled
+            level = round(level, 3)
+            if level < 0.01 and last < 0.01:
+                continue
+            if abs(level - last) < 0.015:
+                continue
+            last = level
+            self._emit("jarvis_mic_level", {"level": level})
 
     def _async_init_wake_engine(self):
         try:
@@ -2827,9 +2884,9 @@ class JarvisAPI:
         """Barge-in: invalidate all older TTS turns immediately and kill active native audio."""
         return self.cancel_playback()
 
-    def _speak_and_suppress_echo(self, text: str):
+    def _speak_and_suppress_echo(self, text: str, on_start=None):
         """Speak text via voice engine while registering it for self-echo suppression and setting TTS playback mute."""
-        if not text or getattr(self, '_voice_muted', False):
+        if not text or getattr(self, '_voice_muted', False) or getattr(self, '_shutting_down', False):
             return
         with getattr(self, '_speak_lock', threading.Lock()):
             cleaned = self._voice._sanitize_text_for_speech(text) if self._voice else text
@@ -2841,12 +2898,21 @@ class JarvisAPI:
             # _tts_speaking is a boolean flag checked by _bg_voice_loop; it stays True while speak() blocks.
             # After speak() returns, _tts_playback_until provides a 2.5s tail buffer for audio decay/reverb.
             self._tts_speaking = True
-            if self._voice:
-                try:
-                    self._voice.speak(text)
-                except Exception as e:
-                    print(f"[desktop] Voice speak error: {e}")
-            self._tts_speaking = False
+            # Native playback never reaches the browser audio path, so tell the HUD explicitly
+            # that J.A.R.V.I.S. is speaking (drives the orb voice glow and the screen-corner glow).
+            def _started():
+                if on_start:
+                    on_start()
+                self._emit("jarvis_native_speech_start", {})
+            try:
+                if self._voice:
+                    try:
+                        self._voice.speak(text, on_start=_started)
+                    except Exception as e:
+                        print(f"[desktop] Voice speak error: {e}")
+            finally:
+                self._tts_speaking = False
+                self._emit("jarvis_native_speech_end", {})
             self._tts_playback_until = time.time() + 2.5  # tail buffer after playback completes
             with self._tts_turn_lock:
                 self._tts_turn_id += 1
@@ -4026,7 +4092,14 @@ class JarvisAPI:
     def shutdown(self):
         """Cleanly stop background mic, wake engine, and voice listener threads."""
         print("[desktop] Performing clean shutdown of all background services...")
+        self._shutting_down = True
         self._bg_voice_active = False
+        # Silence J.A.R.V.I.S. first: speech plays through a separate player process
+        # (mpv/ffplay), which on Windows outlives this process after os._exit unless killed.
+        try:
+            self.cancel_playback()
+        except Exception:
+            pass
         if hasattr(self, '_wake_engine') and self._wake_engine:
             try:
                 self._wake_engine.stop()
@@ -4039,7 +4112,15 @@ class JarvisAPI:
             except Exception:
                 pass
 
+    _mic_start_lock = threading.Lock()
+
     def start_native_mic(self):
+        """Start push-to-talk recording. One at a time: a second start during device warm-up
+        would launch another recorder and lose track of the first."""
+        with self._mic_start_lock:
+            return self._start_native_mic()
+
+    def _start_native_mic(self):
         """Start native Linux microphone recording via verified ffmpeg/arecord/rec background process."""
         if hasattr(self, '_mic_proc') and self._mic_proc and self._mic_proc.poll() is None:
             return {"success": True, "recording": True}
@@ -4930,7 +5011,8 @@ class JarvisAPI:
                     pass
 
     def _emit(self, event: str, data: dict):
-        if self._window:
+        # While the window closes, its UI thread waits for us: calling into it would deadlock.
+        if self._window and not getattr(self, '_shutting_down', False):
             with getattr(self, '_emit_lock', threading.Lock()):
                 try:
                     def _json_default(obj):
@@ -5608,6 +5690,16 @@ class JarvisDesktop:
                 pass
             os._exit(0)
 
+        def _on_closing():
+            # Stop speaking the moment the close button is pressed, before the window tears down.
+            try:
+                api._shutting_down = True
+                api.cancel_playback()
+            except Exception:
+                pass
+
+        if hasattr(window.events, "closing"):
+            window.events.closing += _on_closing
         window.events.closed += _on_closed
 
         try:

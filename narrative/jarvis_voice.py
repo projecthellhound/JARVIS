@@ -54,12 +54,15 @@ GEMINI_MODEL = "gemini-2.5-flash"
 # ── NVIDIA NIM & Dynamic Model Router ─────────────────────────
 NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 NVIDIA_DEEP_MODEL = "nvidia/nemotron-3-ultra-550b-a55b"
-NVIDIA_FAST_MODEL = "nvidia/nemotron-3.5-bolt-e4b"
+NVIDIA_FAST_MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
 NVIDIA_FAST_FALLBACKS = [
-    "nvidia/nemotron-3.5-bolt-e4b",
-    "poolside/laguna-xs-2.1",
     "nvidia/nemotron-3.5-lightning-30b-a3b",
+    "poolside/laguna-xs-2.1",
 ]
+# A fast model that sends nothing for this long is treated as down and skipped for a while,
+# so one unresponsive model cannot add its full timeout to every reply.
+NVIDIA_FAST_STALL_S = 3.5
+NVIDIA_MODEL_COOLDOWN_S = 600.0
 NVIDIA_DEEP_FALLBACKS = [
     "nvidia/nemotron-3-ultra-550b-a55b",
     "nvidia/nemotron-3.5-lightning-30b-a3b",
@@ -598,7 +601,7 @@ class JarvisVoice:
                 "model": self.fish_audio_model,
             }
             try:
-                ws = ws_connect(uri, additional_headers=headers, open_timeout=timeout, ping_interval=None, ping_timeout=None)
+                ws = ws_connect(uri, additional_headers=headers, open_timeout=timeout, close_timeout=1, ping_interval=None, ping_timeout=None)
                 self.mark_fish_ws_healthy()
                 self._warm_fish_ws = ws
                 return ws
@@ -628,14 +631,20 @@ class JarvisVoice:
         threading.Thread(target=_worker, daemon=True, name="FishAudioPrewarm").start()
 
     def close_warm_fish_ws(self):
-        """Cleanly close and clear the warm WebSocket session."""
+        """Drop the warm WebSocket session. The closing handshake can take a while, so it runs in
+        the background: callers are stopping speech and must not wait for it."""
         with self._warm_fish_ws_lock:
-            if self._warm_fish_ws is not None:
-                try:
-                    self._warm_fish_ws.close()
-                except Exception:
-                    pass
-                self._warm_fish_ws = None
+            ws, self._warm_fish_ws = self._warm_fish_ws, None
+        if ws is None:
+            return
+
+        def _close():
+            try:
+                ws.close()
+            except Exception:
+                pass
+
+        threading.Thread(target=_close, daemon=True, name="FishAudioClose").start()
 
     def interrupt(self) -> bool:
         """
@@ -643,7 +652,6 @@ class JarvisVoice:
         and signals any streaming generators to abort.
         """
         self._interrupted.set()
-        self.close_warm_fish_ws()
         halted = False
         with self._playback_lock:
             if self._current_player_proc is not None:
@@ -658,6 +666,7 @@ class JarvisVoice:
                     print(f"[jarvis_voice] Process termination notice: {e}")
                 finally:
                     self._current_player_proc = None
+        self.close_warm_fish_ws()
 
         return halted
 
@@ -854,7 +863,11 @@ class JarvisVoice:
             for fb in NVIDIA_DEEP_FALLBACKS:
                 if fb not in candidate_models:
                     candidate_models.append(fb)
+        down_until = self.__dict__.setdefault("_nvidia_model_down_until", {})
+        responsive = [m for m in candidate_models if time.time() >= down_until.get(m, 0.0)]
+        candidate_models = responsive or candidate_models
         for model_name in candidate_models:
+            full_response = []
             try:
                 headers = {
                     "Authorization": f"Bearer {self.nvidia_key}",
@@ -876,8 +889,8 @@ class JarvisVoice:
                     "chat_template_kwargs": {"thinking": False},
                 }
 
-                full_response = []
-                nv_timeout = httpx.Timeout(timeout, connect=min(timeout, 3.0)) if timeout is not None else httpx.Timeout(12.0, connect=4.0)
+                stall = NVIDIA_FAST_STALL_S if (is_fast_choice and model_name != candidate_models[-1]) else 12.0
+                nv_timeout = httpx.Timeout(timeout, connect=min(timeout, 3.0)) if timeout is not None else httpx.Timeout(stall, connect=4.0)
                 with self.client.stream("POST", NVIDIA_URL, headers=headers, json=payload, timeout=nv_timeout) as r:
                     if r.status_code == 429:
                         self.nvidia_rate_limited = True
@@ -917,6 +930,12 @@ class JarvisVoice:
 
             except Exception as e:
                 print(f"[jarvis_voice] NVIDIA streaming error with model {model_name}: {e}")
+                partial = "".join(full_response).strip()
+                if partial:
+                    # Already shown and spoken: asking another model would repeat the answer.
+                    return partial, False
+                if timeout is None and isinstance(e, httpx.TimeoutException):
+                    down_until[model_name] = time.time() + NVIDIA_MODEL_COOLDOWN_S
                 continue
 
         return "", False
@@ -1147,7 +1166,7 @@ class JarvisVoice:
         """
         Returns the designated model identifier for the requested tier ('fast' vs 'deep').
         - For NVIDIA (Single-Key setup):
-            fast -> nvidia_fast_model ('meta/llama-3.3-70b-instruct' / 'nvidia/nemotron-3.5-bolt-e4b')
+            fast -> nvidia_fast_model ('nvidia/nemotron-3.5-lightning-30b-a3b')
             deep -> nvidia_deep_model ('nvidia/nemotron-3-ultra-550b-a55b')
         - For Anthropic:
             fast -> 'claude-3-5-haiku-20241022'
@@ -1637,11 +1656,63 @@ class JarvisVoice:
         mime = "audio/wav" if audio_bytes.startswith(b"RIFF") else "audio/mp3"
         return f"data:{mime};base64,{b64}"
 
-    def speak(self, text: str) -> None:
-        """Synthesizes and immediately plays audio on system speakers with instant barge-in support."""
+    def _speak_streaming(self, text: str, on_start: callable = None) -> bool:
+        """Play Fish Audio speech while it is still being generated. False means nothing was played."""
+        import shutil
+        import struct
+        player = shutil.which("ffplay")
+        if not (player and self.fish_audio_available and self.fish_streaming_sdk_available and self.is_fish_ws_healthy()):
+            return False
+        proc = None
+        stream = self.stream_fish_audio_pcm(text)
+        try:
+            for pcm, rate in stream:
+                if proc is None:
+                    proc = subprocess.Popen(
+                        [player, "-nodisp", "-autoexit", "-loglevel", "quiet", "-probesize", "32",
+                         "-analyzeduration", "0", "-f", "wav", "-i", "pipe:0"],
+                        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                    with self._playback_lock:
+                        self._current_player_proc = proc
+                    # WAV header with an open-ended length: the total is unknown while streaming.
+                    proc.stdin.write(b"RIFF" + struct.pack("<I", 0xFFFFFFFF) + b"WAVEfmt "
+                                     + struct.pack("<IHHIIHH", 16, 1, 1, rate, rate * 2, 2, 16)
+                                     + b"data" + struct.pack("<I", 0xFFFFFFFF))
+                    if on_start:
+                        on_start()
+                proc.stdin.write(pcm)
+                proc.stdin.flush()
+        except Exception as e:
+            if not self._interrupted.is_set():
+                print(f"[jarvis_voice] Streaming speech notice: {type(e).__name__}: {e}")
+        finally:
+            stream.close()
+            if proc is not None:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+        if proc is None:
+            return self._interrupted.is_set()
+        while proc.poll() is None:
+            if self._interrupted.is_set():
+                proc.kill()
+                break
+            time.sleep(0.02)
+        with self._playback_lock:
+            if self._current_player_proc is proc:
+                self._current_player_proc = None
+        return True
+
+    def speak(self, text: str, on_start: callable = None) -> None:
+        """Play text on the system speakers with barge-in support; on_start runs as the audio begins."""
         if not text:
             return
         self._interrupted.clear()
+        if self._speak_streaming(text, on_start):
+            return
         audio_bytes = self.narrate(text)
         if not audio_bytes or self._interrupted.is_set():
             return
@@ -1673,6 +1744,8 @@ class JarvisVoice:
                     self._current_player_proc = subprocess.Popen(
                         selected_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
                     )
+                if on_start:
+                    on_start()
 
                 # Poll process while staying responsive to barge-in interrupt
                 while self._current_player_proc and self._current_player_proc.poll() is None:

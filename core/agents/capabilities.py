@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
 
@@ -93,9 +94,18 @@ _ollama_cache: Dict[str, Any] = {}
 
 
 def check_local_model() -> Dict[str, Any]:
+    """Checked at most once a minute. A stale result is returned at once and refreshed in the
+    background: probing a stopped Ollama takes over a second, and this runs on the reply path."""
     hit = _ollama_cache.get("v")
-    if hit and time.time() - hit[0] < 60:
-        return dict(hit[1])
+    if hit is None:
+        return _probe_local_model()
+    if time.time() - hit[0] >= 60:
+        _ollama_cache["v"] = (time.time(), hit[1])  # one refresh at a time
+        threading.Thread(target=_probe_local_model, daemon=True, name="ollama-check").start()
+    return dict(hit[1])
+
+
+def _probe_local_model() -> Dict[str, Any]:
     import httpx
     base = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
     want = os.environ.get("JARVIS_AGENT_LOCAL_MODEL", "qwen2.5:3b")

@@ -27,7 +27,7 @@ CONFIG_KEY_SPECS: Dict[str, Dict[str, Any]] = {
     "NVIDIA_FAST_MODEL": {
         "yaml_keys": ["nvidia_fast_model", "fast_model"],
         "aliases": ["NVIDIA_FAST_MODEL", "FAST_MODEL"],
-        "default": "nvidia/nemotron-3.5-bolt-e4b",
+        "default": "nvidia/nemotron-3.5-lightning-30b-a3b",
     },
     "NVIDIA_DEEP_MODEL": {
         "yaml_keys": ["nvidia_deep_model", "deep_model"],
