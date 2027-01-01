@@ -5223,6 +5223,7 @@ body.voiceos-mode #jarvis-hud-notch-wrapper {
         </span>
       </div>
       <input type="text" id="chat-input" placeholder="Ask anything or enter directive... (or hold Space to speak)" />
+      <button type="button" id="conversation-btn" aria-pressed="false" title="Talk continuously without holding Space">Hands-free</button>
       <button type="button" id="mic-btn" class="mic-btn" title="Voice Input (or hold Space to speak)">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
           <path d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3z"/>
@@ -10998,6 +10999,23 @@ if (micBtn) {
 }
 
 // Spacebar Push-to-Talk (instant hands-on speech trigger)
+const conversationBtn = document.getElementById('conversation-btn');
+function showConversationMode(enabled) {
+  conversationBtn.setAttribute('aria-pressed', String(enabled));
+  conversationBtn.textContent = enabled ? 'End hands-free' : 'Hands-free';
+}
+conversationBtn.onclick = async () => {
+  conversationBtn.disabled = true;
+  try {
+    const enabled = conversationBtn.getAttribute('aria-pressed') !== 'true';
+    const result = await api().set_conversation_mode(enabled);
+    if (result.error) { addStatusLine(result.error); return; }
+    showConversationMode(result.enabled);
+    addStatusLine(result.enabled ? 'Listening. Speak naturally and pause to send.' : 'Hands-free conversation ended.');
+  } catch (error) { addStatusLine('Microphone unavailable: ' + error); }
+  finally { conversationBtn.disabled = false; }
+};
+
 let isSpacebarPushToTalk = false;
 
 window.addEventListener('keydown', (e) => {
@@ -11085,11 +11103,23 @@ let activeJarvisTtsTurn = 0;
 let ttsSynthesisFinishedTurns = new Set();
 let ttsNotifiedPlaybackTurns = new Set();
 let activePlayingChunkCount = 0;
+// Interruptions: scheduled chunks (for "skip this"), and turns whose audio must never play again.
+let pcmScheduled = [];            // {turn, seg, source, buffer, startAt, dur}
+let pcmDeadTurnCeiling = 0;       // audio of turns <= this is discarded (stopped or superseded)
+let textDeadTurnCeiling = 0;      // text of turns <= this is discarded (superseded by a correction)
+let pcmSegStart = {};        // "turn:seg" -> AudioContext time the phrase starts playing
+let pcmSkippedSeg = {};           // turn -> highest skipped/dropped phrase index
+let speechCutTurns = new Set();   // turns whose speech was stopped; their text still finishes
 
 function stopJarvisPcmStream() {
   jarvisPcmGeneration++;
   jarvisPcmNextStartTime = 0;
   activePlayingChunkCount = 0;
+  for (const {source} of pcmScheduled) {
+    source.onended = null;
+    try { source.stop(); source.disconnect(); } catch (_) {}
+  }
+  pcmScheduled = []; 
   if (speechPacingTimer) {
     clearInterval(speechPacingTimer);
     speechPacingTimer = null;
@@ -11098,10 +11128,7 @@ function stopJarvisPcmStream() {
     clearTimeout(audioFallbackWatchdog);
     audioFallbackWatchdog = null;
   }
-  if (jarvisPcmContext) {
-    try { jarvisPcmContext.close(); } catch(e) {}
-    jarvisPcmContext = null;
-  }
+  // Keep the AudioContext unlocked across hands-free turns.
 }
 
 function ensureJarvisPcmContext() {
@@ -11117,11 +11144,7 @@ function ensureJarvisPcmContext() {
 }
 
 // Auto-unlock AudioContext on any user gesture across window
-const unlockPcmAudio = () => {
-  if (jarvisPcmContext && jarvisPcmContext.state === 'suspended') {
-    jarvisPcmContext.resume().catch(() => {});
-  }
-};
+const unlockPcmAudio = () => ensureJarvisPcmContext();
 ['click', 'keydown', 'mousedown', 'pointerdown', 'touchstart', 'focus'].forEach(ev => {
   window.addEventListener(ev, unlockPcmAudio, { passive: true });
 });
@@ -11375,9 +11398,123 @@ const JarvisSFX = {
 };
 window.JarvisSFX = JarvisSFX;
 
-function enqueueJarvisPcmChunk(audioB64, sampleRate, text, turnId) {
+function isPcmChunkDead(turnId, seg) {
+  const t = turnId != null ? Number(turnId) : Number(activeJarvisTtsTurn);
+  if (t <= pcmDeadTurnCeiling) return true;
+  if (seg != null && pcmSkippedSeg[t] != null && Number(seg) <= pcmSkippedSeg[t]) return true;
+  return false;
+}
+
+function schedulePcmBuffer(buffer, chunkTurn, seg, atTime) {
+  const ctx = jarvisPcmContext;
+  if (!ctx) return false;
+  const source = ctx.createBufferSource();
+  source.buffer = buffer;
+  source.connect(ctx.destination);
+  // Tap J.A.R.V.I.S.'s voice so the HUD orb glows with the real loudness of his speech
+  if (!window.ttsAnalyser || window._ttsAnalyserCtx !== ctx) {
+    const an = ctx.createAnalyser();
+    an.fftSize = 512;
+    an.smoothingTimeConstant = 0.55;
+    window.ttsAnalyser = an;
+    window.ttsDataArray = new Uint8Array(an.frequencyBinCount);
+    window._ttsAnalyserCtx = ctx;
+  }
+  try { source.connect(window.ttsAnalyser); } catch (e) {}
+  const now = ctx.currentTime;
+  let startAt;
+  if (atTime != null) {
+    startAt = Math.max(now, atTime);
+  } else {
+    // Keep chunks ordered; pre-buffer initial chunk or underruns by 180ms to prevent stuttering
+    const isUnderRun = (activePlayingChunkCount === 0 || now >= jarvisPcmNextStartTime);
+    const leadTime = isUnderRun ? 0.18 : 0.02;
+    startAt = Math.max(now + leadTime, jarvisPcmNextStartTime);
+  }
+  jarvisPcmNextStartTime = Math.max(jarvisPcmNextStartTime, startAt + buffer.duration);
+  ttsPlaybackEndTime = Math.max(
+    ttsPlaybackEndTime,
+    Date.now() + Math.max(250, (startAt - now + buffer.duration) * 1000)
+  );
+  activePlayingChunkCount++;
+  const entry = { turn: chunkTurn, seg: seg != null ? Number(seg) : null, source, buffer, startAt, dur: buffer.duration };
+  pcmScheduled.push(entry);
+  if (entry.seg != null) {
+    const segKey = chunkTurn + ':' + entry.seg;
+    if (pcmSegStart[segKey] == null || startAt < pcmSegStart[segKey]) pcmSegStart[segKey] = startAt;
+  }
+  source.onended = () => {
+    try { source.disconnect(); } catch(e) {}
+    pcmScheduled = pcmScheduled.filter(e => e !== entry);
+    activePlayingChunkCount = Math.max(0, activePlayingChunkCount - 1);
+    checkAndNotifyPlaybackCompletion(chunkTurn);
+  };
+  source.start(startAt);
+  if (window.__jarvisAudioProbe) window.__jarvisAudioProbe({ turn: chunkTurn, seg, scheduledAt: startAt, ctxNow: now, perfNow: performance.now() });
+  isPlayingJarvisQueue = true;
+  setHudState('speaking');
+  return true;
+}
+
+// Remove scheduled audio of one turn matching `pick`, then close the gap: whatever is left
+// (later phrases) plays on straight away. Used by "skip this" and by a failed Fish phrase.
+function removeScheduledSegments(turn, pick) {
+  const ctx = jarvisPcmContext;
+  if (!ctx) return 0;
+  const now = ctx.currentTime;
+  const mine = pcmScheduled.filter(e => e.turn === turn && e.startAt + e.dur > now).sort((a, b) => a.startAt - b.startAt);
+  const gone = mine.filter(pick);
+  if (!gone.length) return 0;
+  const keep = mine.filter(e => !gone.includes(e));
+  mine.forEach(e => {
+    try { e.source.onended = null; e.source.stop(); e.source.disconnect(); } catch (err) {}
+  });
+  pcmScheduled = pcmScheduled.filter(e => !mine.includes(e));
+  activePlayingChunkCount = Math.max(0, activePlayingChunkCount - mine.length);
+  jarvisPcmNextStartTime = now;
+  let at = now + 0.03;
+  keep.forEach(e => {
+    schedulePcmBuffer(e.buffer, e.turn, e.seg, at);
+    at += e.dur;
+  });
+  return gone.length;
+}
+
+// saidAgo: seconds since the operator started saying "skip this". "This" is the phrase that
+// was playing then; if it has already finished, nothing is skipped.
+function skipCurrentJarvisItem(turn, saidAgo) {
+  const ctx = jarvisPcmContext;
+  if (!ctx) return;
+  const now = ctx.currentTime;
+  const mine = pcmScheduled.filter(e => e.turn === turn && e.startAt + e.dur > now).sort((a, b) => a.startAt - b.startAt);
+  if (!mine.length) return;
+  const playing = mine.find(e => e.startAt <= now) || mine[0];
+  const seg = playing.seg;
+  if (saidAgo != null && seg != null) {
+    const segStart = pcmSegStart[turn + ':' + seg];
+    if (segStart == null || playing.startAt > now || segStart > now - Number(saidAgo) + 0.25) return;
+  }
+  if (seg == null) {
+    removeScheduledSegments(turn, () => true);
+  } else {
+    // Late chunks of the skipped phrase (still being generated) are dropped as they arrive.
+    pcmSkippedSeg[turn] = Math.max(pcmSkippedSeg[turn] ?? -1, seg);
+    removeScheduledSegments(turn, e => e.seg != null && e.seg <= seg);
+  }
+  const remaining = Math.max(0, jarvisPcmNextStartTime - ctx.currentTime);
+  try {
+    if (window.pywebview && window.pywebview.api && typeof window.pywebview.api.notify_tts_timeline === 'function') {
+      window.pywebview.api.notify_tts_timeline(turn, remaining);
+    }
+  } catch (e) {}
+  checkAndNotifyPlaybackCompletion(turn);
+}
+window.skipCurrentJarvisItem = skipCurrentJarvisItem;
+
+function enqueueJarvisPcmChunk(audioB64, sampleRate, text, turnId, seg) {
   if (!audioB64) return;
   if (turnId != null && Number(turnId) !== Number(activeJarvisTtsTurn)) return;
+  if (isPcmChunkDead(turnId, seg)) return false;
   const generation = jarvisPcmGeneration;
   const ctx = ensureJarvisPcmContext();
   if (!ctx) return false;
@@ -11409,41 +11546,9 @@ function enqueueJarvisPcmChunk(audioB64, sampleRate, text, turnId) {
       }
     }
 
-    const source = ctx.createBufferSource();
-    source.buffer = buffer;
-    source.connect(ctx.destination);
-    // Tap J.A.R.V.I.S.'s voice so the HUD orb glows with the real loudness of his speech
-    if (!window.ttsAnalyser || window._ttsAnalyserCtx !== ctx) {
-      const an = ctx.createAnalyser();
-      an.fftSize = 512;
-      an.smoothingTimeConstant = 0.55;
-      window.ttsAnalyser = an;
-      window.ttsDataArray = new Uint8Array(an.frequencyBinCount);
-      window._ttsAnalyserCtx = ctx;
-    }
-    try { source.connect(window.ttsAnalyser); } catch (e) {}
-    const now = ctx.currentTime;
-    // Keep chunks ordered; pre-buffer initial chunk or underruns by 180ms to prevent stuttering
-    const isUnderRun = (activePlayingChunkCount === 0 || now >= jarvisPcmNextStartTime);
-    const leadTime = isUnderRun ? 0.18 : 0.02;
-    const startAt = Math.max(now + leadTime, jarvisPcmNextStartTime);
-    jarvisPcmNextStartTime = startAt + buffer.duration;
-    ttsPlaybackEndTime = Math.max(
-      ttsPlaybackEndTime,
-      Date.now() + Math.max(250, (startAt - now + buffer.duration) * 1000)
-    );
     if (generation !== jarvisPcmGeneration) return false;
-    activePlayingChunkCount++;
     const chunkTurn = turnId != null ? Number(turnId) : Number(activeJarvisTtsTurn);
-    source.onended = () => {
-      try { source.disconnect(); } catch(e) {}
-      activePlayingChunkCount = Math.max(0, activePlayingChunkCount - 1);
-      checkAndNotifyPlaybackCompletion(chunkTurn);
-    };
-    source.start(startAt);
-    isPlayingJarvisQueue = true;
-    setHudState('speaking');
-    return true;
+    return schedulePcmBuffer(buffer, chunkTurn, seg, null);
   } catch (e) {
     console.warn('[JarvisPCM] chunk playback error:', e);
     return false;
@@ -13202,6 +13307,7 @@ window.jarvis = window.joe = {
         showSubtitles('STOP COMMAND DETECTED — Voice playback cancelled.', 'VOICE CONTROL');
         break;
       case 'jarvis_voice_mute_changed':
+        if (data?.muted) showConversationMode(false);
         if (data && typeof data.muted === 'boolean') {
           window.isVoiceMuted = data.muted;
           if (typeof window.safeStorageSet === 'function') {
@@ -13272,6 +13378,10 @@ window.jarvis = window.joe = {
         }
         break;
 
+      case 'jarvis_voice_retry':
+        addStatusLine(data.message);
+        setHudState('listening');
+        break;
       case 'jarvis_voice_detected':
       case 'joe_voice_detected':
         if (jarvisWakeTimer) clearTimeout(jarvisWakeTimer);
@@ -13324,7 +13434,7 @@ window.jarvis = window.joe = {
           console.log(`[JarvisAudio] Received PCM chunk (turn=${data.turn_id}, sample_rate=${data.sample_rate}, len=${data.audio ? data.audio.length : 0})`);
           hasReceivedAudioChunk = true;
           setHudState('speaking');
-          enqueueJarvisPcmChunk(data.audio, data.sample_rate || 44100, data.text || '', data.turn_id);
+          enqueueJarvisPcmChunk(data.audio, data.sample_rate || 44100, data.text || '', data.turn_id, data.seg);
         }
         break;
 
@@ -13337,8 +13447,44 @@ window.jarvis = window.joe = {
         break;
 
       case 'jarvis_stop_pcm':
-        // Backend requests stop of browser PCM before switching to native playback
+        // Backend requests stop of browser PCM ("stop", mute, a new or corrected request).
         stopJarvisPcmStream();
+        if ('speechSynthesis' in window) { try { window.speechSynthesis.cancel(); } catch(e) {} }
+        if (data && data.turn_id != null) {
+          const deadTurn = Number(data.turn_id);
+          // Any chunk of this turn still in flight arrives after this: never play it.
+          pcmDeadTurnCeiling = Math.max(pcmDeadTurnCeiling, deadTurn);
+          if (data.superseded) textDeadTurnCeiling = Math.max(textDeadTurnCeiling, deadTurn);
+          if (data.cut) {
+            // Stopped, not replaced: the answer text stays and finishes without waiting for audio.
+            speechCutTurns.add(deadTurn);
+            ttsSynthesisFinishedTurns.add(deadTurn);
+            isPlayingJarvisQueue = false;
+            hasReceivedAudioChunk = false;
+            if (jarvisHudState === 'speaking') setHudState('idle');
+            checkAndNotifyPlaybackCompletion(deadTurn);
+          }
+        }
+        break;
+
+      case 'jarvis_skip_item':
+        if (data && data.turn_id != null) skipCurrentJarvisItem(Number(data.turn_id), data.said_ago_s);
+        break;
+
+      case 'jarvis_drop_segment':
+        // Fish failed part-way through a phrase: drop its partial audio; the fallback voice repeats it.
+        if (data && data.turn_id != null && data.seg != null) {
+          const dropTurn = Number(data.turn_id);
+          const dropSeg = Number(data.seg);
+          pcmSkippedSeg[dropTurn] = Math.max(pcmSkippedSeg[dropTurn] ?? -1, dropSeg - 1);
+          removeScheduledSegments(dropTurn, e => e.seg === dropSeg);
+        }
+        break;
+
+      case 'jarvis_revision':
+        if (data && data.request) {
+          showSubtitles(`Correction: ${data.correction} → ${data.request}`, 'INPUT COMMAND');
+        }
         break;
 
       case 'scan_status':
@@ -13484,6 +13630,7 @@ window.jarvis = window.joe = {
       case 'joe_stream_chunk':
         if (data) {
           const tId = data.turn_id != null ? Number(data.turn_id) : activeJarvisTtsTurn;
+          if (data.turn_id != null && tId <= textDeadTurnCeiling) break;  // text of a replaced request
           console.log(`[JarvisText] Received stream chunk (turn=${tId}, len=${data.chunk ? data.chunk.length : 0})`);
           updateStreamingChunk(data.chunk, tId);
         }
@@ -13507,7 +13654,7 @@ window.jarvis = window.joe = {
       case 'jarvis_answer':
       case 'joe_answer':
         const ansTurn = data && data.turn_id != null ? Number(data.turn_id) : activeJarvisTtsTurn;
-        if (ansTurn < activeJarvisTtsTurn) {
+        if (ansTurn < activeJarvisTtsTurn || (data && data.turn_id != null && ansTurn <= textDeadTurnCeiling)) {
           console.warn(`[JarvisText] Dropping stale answer for turn ${ansTurn} (active is ${activeJarvisTtsTurn})`);
           break;
         }
@@ -13521,7 +13668,7 @@ window.jarvis = window.joe = {
         isLlmDoneTurns.add(ansTurn);
 
         // Check if audio has already arrived, is playing, or is still synthesizing for this turn
-        const isAudioActive = Boolean(
+        const isAudioActive = !(data && data.speech_cut) && !speechCutTurns.has(ansTurn) && Boolean(
           isPlayingJarvisQueue ||
           activePlayingChunkCount > 0 ||
           hasReceivedAudioChunk ||

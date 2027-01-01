@@ -16,6 +16,7 @@ else:
     _webview_import_error = ""
 import asyncio
 import threading
+import collections
 import queue
 import json
 import re
@@ -85,7 +86,12 @@ except ImportError:
     sr = None
 from core.wake_word import WakeWordEngine
 from core.jarvis_memory import JarvisMemory
-from narrative.jarvis_voice import JarvisVoice
+from narrative.jarvis_voice import JarvisVoice, FishPhraseError, CHAT_TURN_BUDGET_S
+from core.interruptions import (
+    classify as classify_interruption, merge_revision, split_items, is_recent_echo, spoken_fraction_ok, strip_echo,
+    STOP as INT_STOP, SKIP as INT_SKIP, REVISE as INT_REVISE, NONE as INT_NONE,
+)
+from core import local_fastpath
 from narrative.session_memory import SessionMemory
 
 ROOT = Path(__file__).parent
@@ -980,6 +986,74 @@ def _snap_hud_window_to_top_center(hud_w: int = 420, hud_h: int = 68, win_name: 
     threading.Thread(target=_worker, daemon=True).start()
 
 
+class _PhraseFeed:
+    """Phrases of one reply, in order, for the speech worker.
+
+    Unlike a queue, phrases stay readable after they are taken, and the reader can stop
+    at any moment (stop_fn), so a cancelled reply never blocks its worker."""
+
+    def __init__(self):
+        self._items: List[str] = []
+        self._closed = False
+        self._cv = threading.Condition()
+
+    def put(self, item: Optional[str]) -> None:
+        with self._cv:
+            if item is None:
+                self._closed = True
+            elif not self._closed:
+                self._items.append(item)
+            self._cv.notify_all()
+
+    def close(self) -> None:
+        self.put(None)
+
+    def get_nowait(self):  # old drain loops treat the feed like a queue: nothing to drain
+        raise queue.Empty
+
+    def iter(self, stop_fn):
+        i = 0
+        while True:
+            with self._cv:
+                while i >= len(self._items) and not self._closed:
+                    if stop_fn():
+                        return
+                    self._cv.wait(0.1)
+                if i >= len(self._items):
+                    return
+                item = self._items[i]
+            i += 1
+            if stop_fn():
+                return
+            yield item
+
+
+_PROVIDER_NAMES = {"nvidia": "NVIDIA", "groq": "Groq", "gemini": "Gemini", "anthropic": "Claude",
+                   "local": "the local model"}
+
+
+def provider_outage_message(report: List[dict], salutation: str = "Sir") -> str:
+    """A short, truthful line when no chat model answered, built from what each one did."""
+    groups: Dict[str, List[str]] = {}
+    for entry in report or []:
+        outcome = entry.get("outcome")
+        if outcome in ("ok", "partial"):
+            continue
+        desc = {"rate_limited": "rate-limited", "timeout": "not answering in time",
+                "out_of_time": "not answering in time"}.get(outcome, "unavailable")
+        name = _PROVIDER_NAMES.get(entry.get("provider"), str(entry.get("provider")))
+        if name not in sum(groups.values(), []):
+            groups.setdefault(desc, []).append(name)
+    if not groups:
+        return f"No language model is reachable right now, {salutation}. I'm still listening."
+
+    def _join(names: List[str]) -> str:
+        return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+    parts = [f"{_join(names)} {'is' if len(names) == 1 else 'are'} {desc}" for desc, names in groups.items()]
+    return f"I can't reach a language model right now, {salutation}: {'; '.join(parts)}. I'm still listening."
+
+
 class JarvisAPI:
     def __init__(self, initial_mode: str = "full"):
         self._window = None
@@ -1025,6 +1099,22 @@ class JarvisAPI:
         self._tts_speaking = False
         self._tts_playback_until = 0.0
         self._cfg = self._load_config()
+        # Interruptions ("stop", "skip this", "wait, just the afternoon") and stale-audio control
+        self._active_reply = None            # the request J.A.R.V.I.S. is answering now
+        self._reply_seq = 0
+        self._speech_cut_turns = set()       # turns whose speech was stopped (their text still shows)
+        self._pcm_gate = threading.Lock()    # orders audio chunks against stop/cancel
+        self._spoken_timeline = []           # (start, end, text) of what the speakers played
+        self._native_items = None            # list reply being spoken natively, item by item
+        self._pending_voice_t_end = None     # end of the operator's last voice command
+        self._latency_log = []               # measurements (see _record_latency)
+        # Loudness of what the speakers play, per 80 ms, on the wall clock: lets the voice
+        # listener tell the operator from J.A.R.V.I.S.'s own voice coming back into the mic.
+        self._ref_env = collections.deque(maxlen=900)
+        self._ref_lock = threading.Lock()
+        self._echo_coupling = 0.3            # mic loudness per unit of speaker loudness (learned)
+        if self._voice is not None:
+            self._voice.playback_tap = self._note_reference
 
         # Rolling Short-Term Conversational Context Manager
         try:
@@ -1082,6 +1172,7 @@ class JarvisAPI:
             from core.agents.desktop_bridge import AgentBridge
             self._agent_bridge = AgentBridge(
                 speak_fn=self._speak_agent_line,
+                display_only_fn=self._display_agent_line,
                 is_busy_fn=self._agent_tts_busy,
                 salutation_fn=lambda: JarvisMemory().get_salutation(),
             ).start()
@@ -1112,7 +1203,10 @@ class JarvisAPI:
         self._emit("jarvis_answer", {"text": text, "mode": "agent", "turn_id": t_id})
 
     def _speak_agent_line(self, text: str):
-        """Speak an agent line and show it in the chat at the moment the voice starts."""
+        """Speak an agent line and show it in the chat at the moment the voice starts.
+
+        A list-shaped line (a calendar day, search hits) is spoken one item at a time, so
+        "skip this" can move to the next item and "stop" can end it between or during items."""
         lock = threading.Lock()
         shown = [False]
 
@@ -1123,17 +1217,36 @@ class JarvisAPI:
                 shown[0] = True
             self._display_agent_line(text)
 
+        items = split_items(text) or [text]
+        state = {"items": items, "idx": 0, "skip": False, "cut": False}
+        self._native_items = state
         # Slow or failed speech must never hold the text back for long.
         fallback = threading.Timer(2.5, show)
         fallback.daemon = True
         fallback.start()
         try:
-            self._speak_and_suppress_echo(text, on_start=show)
+            for i, item in enumerate(items):
+                if state["cut"] or getattr(self, '_shutting_down', False) or getattr(self, '_voice_muted', False):
+                    break
+                state["idx"], state["skip"], state["started_at"] = i, False, None
+
+                def started(i=i):
+                    if state["idx"] == i:
+                        state["started_at"] = time.time()
+                    show()
+                self._speak_and_suppress_echo(item, on_start=started)
+                if state["cut"]:
+                    break
         finally:
+            if self._native_items is state:
+                self._native_items = None
             fallback.cancel()
             show()
+            reply = self._active_reply
+            if reply:
+                reply["last_activity"] = time.time()
 
-    def _try_agent_dispatch(self, text: str, source: str = "typed") -> bool:
+    def _try_agent_dispatch(self, text: str, source: str = "typed", reply: Optional[dict] = None) -> bool:
         """Offer the request to the agents first. True means agents (or a yes/no) handled it."""
         bridge = getattr(self, '_agent_bridge', None)
         if bridge is None:
@@ -1145,7 +1258,235 @@ class JarvisAPI:
             return False
         if outcome.handled:
             print(f"[desktop] Request handled by agents ({outcome.kind}): {', '.join(outcome.task_ids)}")
+            if reply is not None:
+                reply["task_ids"].extend(outcome.task_ids)
+                reply["kind"] = "agents"
         return outcome.handled
+
+    # ── Interruptions: "stop", "skip this", "wait, just the afternoon" ──
+    def _is_jarvis_speaking(self) -> bool:
+        voice = getattr(self, '_voice', None)
+        return bool(
+            getattr(self, '_tts_speaking', False)
+            or time.time() < getattr(self, '_tts_playback_until', 0.0)
+            or self._native_items is not None
+            or (voice is not None and voice.is_speaking())
+        )
+
+    def _reply_is_recent(self, window: float = 20.0) -> bool:
+        reply = self._active_reply
+        return bool(reply) and (time.time() - reply.get("last_activity", 0.0) < window)
+
+    def _confirmation_pending(self) -> bool:
+        bridge = getattr(self, '_agent_bridge', None)
+        try:
+            return bool(bridge and bridge.pending_task_ids())
+        except Exception:
+            return False
+
+    def _record_latency(self, kind: str, ms: float, endpoint: str, **extra):
+        entry = {"kind": kind, "ms": round(ms, 1), "endpoint": endpoint, "at": time.time(), **extra}
+        self._latency_log.append(entry)
+        if len(self._latency_log) > 200:
+            del self._latency_log[:100]
+        print(f"[LATENCY] {kind}: {ms:.0f} ms (ends at: {endpoint})")
+
+    def _log_first_audio(self, endpoint: str):
+        """End-of-user-speech (voice) or submit (typed) -> first reply audio, once per request."""
+        pend = getattr(self, '_first_audio_pending', None)
+        if not pend:
+            return
+        self._first_audio_pending = None
+        kind = "speech_end_to_first_audio" if pend["source"] == "voice" else "submit_to_first_audio"
+        self._record_latency(kind, (time.time() - pend["t0"]) * 1000.0, endpoint, request=pend["text"][:60])
+
+    def _note_reference(self, pcm: bytes, start: float, rate: int = 24000):
+        """Record the loudness envelope of audio that will play from `start` (wall clock)."""
+        try:
+            import numpy as np
+            arr = np.frombuffer(pcm, dtype=np.int16).astype(np.float32)
+        except Exception:
+            return
+        block = max(1, int(rate * 0.08))
+        with self._ref_lock:
+            for i in range(0, len(arr), block):
+                seg = arr[i:i + block]
+                if seg.size:
+                    self._ref_env.append((start + i / float(rate), float(np.sqrt(np.mean(seg * seg)))))
+
+    def _clear_reference_after(self, t: float):
+        """Speech was cut at t: nothing queued after it will play."""
+        with self._ref_lock:
+            kept = [e for e in self._ref_env if e[0] < t]
+            self._ref_env.clear()
+            self._ref_env.extend(kept)
+
+    def _reference_level(self, t: float, back: float = 0.35, ahead: float = 0.15):
+        """(loudest speaker level near t, whether any speaker audio is known around t).
+        The window allows for output latency and room reverb."""
+        level, known = 0.0, False
+        with self._ref_lock:
+            for (et, rms) in reversed(self._ref_env):
+                if et > t + 1.5:
+                    continue
+                if et < t - 1.5:
+                    break
+                known = True
+                if t - back <= et <= t + ahead and rms > level:
+                    level = rms
+        return level, known
+
+    def _note_spoken(self, start: float, end: float, text: str):
+        """Remember what the speakers play and when, to recognise our own voice in the mic."""
+        if not text:
+            return
+        tl = self._spoken_timeline
+        tl.append((start, end, text))
+        if len(tl) > 80:
+            del tl[:40]
+
+    def _spoken_between(self, t_a: float, t_b: float) -> List[str]:
+        return [txt for (st, en, txt) in list(self._spoken_timeline) if st <= t_b and en >= t_a]
+
+    def _handle_interruption(self, text: str, source: str = "typed", t_speech_end: Optional[float] = None,
+                             t_speech_start: Optional[float] = None) -> bool:
+        """Act on an interruption. True means it was one and has been handled."""
+        speaking = self._is_jarvis_speaking()
+        recent = speaking or self._reply_is_recent()
+        it = classify_interruption(text, reply_active=recent)
+        if it.kind == INT_NONE:
+            return False
+        if it.kind in (INT_STOP, INT_REVISE) and self._confirmation_pending():
+            from core.agents.desktop_bridge import parse_confirmation
+            if parse_confirmation(text) is not None:
+                # A spoken yes/no to a waiting action stays a yes/no; just stop talking first.
+                if speaking:
+                    self.silence_speech("confirmation answer", t_ref=t_speech_end)
+                return False
+        t_ref = t_speech_end or time.time()
+        if it.kind == INT_STOP:
+            print(f"[desktop] Stop command ({source}): '{text}' — silencing, no spoken acknowledgement.")
+            self.silence_speech("stop", t_ref=t_ref)
+            self._emit("jarvis_stop_command", {"text": text})
+            self._wake_window_expires = 0.0
+            if not getattr(self, '_voice_muted', False):
+                self._start_follow_up_window()  # still available: the next request needs no wake word
+            return True
+        if it.kind == INT_SKIP:
+            if not speaking:
+                print(f"[desktop] '{text}': nothing is playing to skip.")
+                return True
+            self.skip_current_item(t_ref=t_ref, t_said=t_speech_start)
+            return True
+        # REVISE
+        reply = self._active_reply
+        if not reply or not reply.get("query") or not recent:
+            return False  # nothing to correct: an ordinary request
+        self._revise_reply(reply, it.text, source, t_ref)
+        return True
+
+    def silence_speech(self, reason: str = "stop", t_ref: Optional[float] = None):
+        """Silence J.A.R.V.I.S. now and clear queued speech; the reply's text stays on screen.
+
+        Used for "stop" and for mute. The current turn's late audio is discarded (here and in
+        the page), queued agent lines are dropped, and the rest of that request's agent lines
+        are shown without being spoken."""
+        with self._tts_turn_lock:
+            turn = self._tts_turn_id
+        with self._pcm_gate:
+            self._speech_cut_turns.add(turn)
+            self._tts_speaking = False
+            self._tts_playback_until = time.time() + 0.3  # room decay only: nothing else is coming
+            self._emit("jarvis_stop_pcm", {"turn_id": turn, "cut": True, "reason": reason})
+        items = self._native_items
+        if items is not None:
+            items["cut"] = True
+        if getattr(self, '_voice', None):
+            try:
+                self._voice.interrupt()
+            except Exception:
+                pass
+        self._kill_native_players()
+        t_silent = time.time()
+        self._clear_reference_after(t_silent)
+        with self._turn_events_lock:
+            for ev in self._turn_playback_events.values():
+                ev.set()
+        feed = getattr(self, '_active_tts_text_queue', None)
+        if isinstance(feed, _PhraseFeed):
+            feed.close()
+        bridge = getattr(self, '_agent_bridge', None)
+        reply = self._active_reply
+        if bridge is not None:
+            bridge.silence(mute_ids=tuple(reply["task_ids"]) if reply else ())
+        if reply:
+            reply["last_activity"] = time.time()
+        if t_ref:
+            self._record_latency("interruption_to_silence", (t_silent - t_ref) * 1000.0,
+                                 "stop issued to player: page AudioContext closed + native player killed",
+                                 reason=reason)
+        return {"success": True, "stopped": True}
+
+    def skip_current_item(self, t_ref: Optional[float] = None, t_said: Optional[float] = None) -> str:
+        """Skip the item being spoken and continue with the next; with no next item, end.
+
+        t_said: when the operator started saying it. "This" is the item that was playing
+        then: if that item has already finished, nothing is skipped."""
+        items = self._native_items
+        if items is not None and not items.get("cut"):
+            started = items.get("started_at")
+            if t_said and (started is None or started > t_said + 0.25):
+                print(f"[desktop] Skip: the item playing when the operator spoke has finished; "
+                      f"item {items['idx'] + 1} keeps playing.")
+                return "none"
+            items["skip"] = True
+            idx = items["idx"]
+            print(f"[desktop] Skip: item {idx + 1}/{len(items['items'])} of the spoken list.")
+            if getattr(self, '_voice', None):
+                self._voice.interrupt()
+            if t_ref:
+                self._record_latency("interruption_to_silence", (time.time() - t_ref) * 1000.0,
+                                     "native player killed (skip)", reason="skip")
+            return "native"
+        with self._tts_turn_lock:
+            turn = self._tts_turn_id
+        print(f"[desktop] Skip: current phrase of turn {turn} (page audio).")
+        self._emit("jarvis_skip_item", {"turn_id": turn,
+                                        "said_ago_s": round(time.time() - t_said, 3) if t_said else None})
+        if t_ref:
+            self._record_latency("interruption_to_silence", (time.time() - t_ref) * 1000.0,
+                                 "skip issued to page audio queue", reason="skip")
+        return "page"
+
+    def notify_tts_timeline(self, turn_id: Optional[int] = None, remaining_s: float = 0.0) -> dict:
+        """From the page after it skipped an item: how much audio is still scheduled."""
+        with self._tts_turn_lock:
+            if turn_id is not None and int(turn_id) != self._tts_turn_id:
+                return {"success": False}
+        try:
+            self._tts_playback_until = time.time() + max(0.0, float(remaining_s))
+        except (TypeError, ValueError):
+            pass
+        return {"success": True}
+
+    def _revise_reply(self, reply: dict, correction: str, source: str, t_ref: float):
+        """Replace the reply in progress with an answer to the corrected request, once."""
+        merged = merge_revision(reply["query"], correction)
+        print(f"[desktop] Correction: '{reply['query']}' + '{correction}' -> '{merged}'")
+        task_ids = list(reply.get("task_ids") or [])
+        reply["superseded"] = True
+        bridge = getattr(self, '_agent_bridge', None)
+        if bridge is not None:
+            bridge.silence(drop_ids=tuple(task_ids))
+        self.cancel_playback()
+        if t_ref:
+            self._record_latency("interruption_to_silence", (time.time() - t_ref) * 1000.0,
+                                 "stop issued to player: page AudioContext closed + native player killed",
+                                 reason="revise")
+        if bridge is not None and task_ids:
+            bridge.cancel_tasks(task_ids)
+        self._emit("jarvis_revision", {"original": reply["query"], "correction": correction, "request": merged})
+        self._start_request(merged, t_ref, source, revision_of=reply.get("id"))
 
     def _on_watchdog_alert(self, alert: dict):
         """Deliver ambient watchdog telemetry alert to HUD and subtitle overlay."""
@@ -1316,6 +1657,15 @@ class JarvisAPI:
             t0 = (submit_time / 1000.0) if submit_time > 1e11 else submit_time
         else:
             t0 = time.time()
+        t_speech_end = None
+        if source == "voice" and self._pending_voice_t_end and time.time() - self._pending_voice_t_end < 30.0:
+            t_speech_end, self._pending_voice_t_end = self._pending_voice_t_end, None
+        # Interruptions act on the reply in progress; they are never new requests.
+        if self._handle_interruption(text, source, t_speech_end=t_speech_end):
+            return
+        self._start_request(text, t_speech_end or t0, source)
+
+    def _start_request(self, text: str, t0: float, source: str = "typed", revision_of: Optional[int] = None):
         self._msg_t0 = t0
         print(f"[TIMING] Backend received: +{(time.time() - t0)*1000.0:.1f}ms (source={source})")
         if getattr(self, '_voice', None) and hasattr(self._voice, 'warm_fish_ws_async'):
@@ -1348,7 +1698,12 @@ class JarvisAPI:
             except Exception:
                 pass
         self._memory.add("user", text)
-        threading.Thread(target=self._run_process_input, args=(text, t0, source), daemon=True).start()
+        self._reply_seq += 1
+        reply = {"id": self._reply_seq, "query": text, "source": source, "t0": t0, "task_ids": [],
+                 "kind": "pending", "last_activity": time.time(), "revision_of": revision_of}
+        self._active_reply = reply
+        self._first_audio_pending = {"t0": t0, "source": source, "text": text}
+        threading.Thread(target=self._run_process_input, args=(text, t0, source, reply), daemon=True).start()
 
     def _on_skill_progress(self, finfo):
         if isinstance(finfo, dict) and "file" in finfo:
@@ -1995,12 +2350,26 @@ class JarvisAPI:
             return True
         return False
 
-    def _run_process_input(self, text: str, t0: Optional[float] = None, source: str = "typed"):
+    def _run_process_input(self, text: str, t0: Optional[float] = None, source: str = "typed",
+                           reply: Optional[dict] = None):
         if t0 is None:
             t0 = getattr(self, '_msg_t0', time.time())
         try:
+            # Questions about this computer: measured directly, no model involved, so they work
+            # (with real figures) even when every chat provider is down.
+            local_kind = local_fastpath.match(text)
+            if local_kind:
+                sal = JarvisMemory().get_salutation() or "Sir"
+                ok, answer = local_fastpath.answer(local_kind, sal)
+                print(f"[desktop] Local system query ({local_kind}) answered from system tools "
+                      f"in {(time.time() - t0) * 1000.0:.0f} ms (ok={ok}).")
+                if reply is not None:
+                    reply["kind"] = "local"
+                self._run_ask(text, t0=t0, preset_text=answer)
+                return
+
             # Agents first: returns as soon as tasks are dispatched (they run in the background).
-            if self._try_agent_dispatch(text, source):
+            if self._try_agent_dispatch(text, source, reply):
                 return
 
             # Fast-path check: Window mode switching (Top-Center HUD notch vs God's Eye console)
@@ -2901,6 +3270,9 @@ class JarvisAPI:
             # Native playback never reaches the browser audio path, so tell the HUD explicitly
             # that J.A.R.V.I.S. is speaking (drives the orb voice glow and the screen-corner glow).
             def _started():
+                now = time.time()
+                self._note_spoken(now, now + max(1.0, len(cleaned or text) / 14.0), cleaned or text)
+                self._log_first_audio("first PCM written to the native player (ffplay)")
                 if on_start:
                     on_start()
                 self._emit("jarvis_native_speech_start", {})
@@ -2913,7 +3285,9 @@ class JarvisAPI:
             finally:
                 self._tts_speaking = False
                 self._emit("jarvis_native_speech_end", {})
-            self._tts_playback_until = time.time() + 2.5  # tail buffer after playback completes
+            interrupted = bool(self._voice and self._voice._interrupted.is_set())
+            # Tail for room echo after playback; after "stop"/"skip" the speakers are already quiet.
+            self._tts_playback_until = time.time() + (0.3 if interrupted else 2.5)
             with self._tts_turn_lock:
                 self._tts_turn_id += 1
             return True
@@ -3161,7 +3535,14 @@ class JarvisAPI:
         except Exception as e:
             print(f"[desktop] Sentence TTS streaming error: {e}")
 
-    def _run_ask(self, question: str, t0: Optional[float] = None):
+    def _run_ask(self, question: str, t0: Optional[float] = None, preset_text: Optional[str] = None):
+        """Answer one request with streamed text and speech.
+
+        preset_text: an answer already known (local system figures): no model is asked.
+        Speech: each phrase is its own Fish Audio session, so phrase boundaries are exact
+        ("skip this" in the page, resume after a Fish failure). If Fish fails, the rest of the
+        answer continues in the fallback voice from the first phrase not yet heard.
+        """
         if t0 is None:
             t0 = getattr(self, '_msg_t0', time.time())
         # Every answer gets a monotonically increasing TTS turn ID. The browser
@@ -3180,19 +3561,18 @@ class JarvisAPI:
 
         self._emit("jarvis_stream_start", {"turn_id": tts_turn_id})
         sentence_buffer = ""
-        tts_text_queue = queue.Queue()
+        tts_text_queue = _PhraseFeed()
         self._active_tts_text_queue = tts_text_queue
-        tts_audio_queue = queue.Queue(maxsize=15)
         sent_count = 0
-        tts_state = {"emitted": False}
+        tts_state = {"emitted": False, "report": {"fish": 0, "fallback": 0, "unspoken": 0,
+                                                  "fish_error": None, "resumed_at": None}}
+        self._last_tts_report = tts_state["report"]
         fish_stream_available = bool(
             self._voice
             and getattr(self._voice, "fish_audio_available", False)
             and getattr(self._voice, "fish_streaming_sdk_available", False)
             and (not hasattr(self._voice, "is_fish_ws_healthy") or self._voice.is_fish_ws_healthy())
         )
-        if self._voice and getattr(self._voice, "fish_audio_available", False) and not fish_stream_available:
-            print("[desktop] Fish Audio streaming SDK unavailable; using complete-phrase Fish TTS fallback for this answer.")
 
         def is_turn_stale() -> bool:
             with self._tts_turn_lock:
@@ -3200,239 +3580,99 @@ class JarvisAPI:
                     return True
             return self._active_tts_turn_abort.is_set()
 
+        def speech_stale() -> bool:
+            """Speech of this turn is over (superseded, stopped, muted or closing); text may go on."""
+            return (is_turn_stale() or tts_turn_id in self._speech_cut_turns
+                    or getattr(self, '_voice_muted', False) or getattr(self, '_shutting_down', False))
+
+        def emit_pcm(pcm: bytes, seg: int, text: str, phrase: str) -> bool:
+            """Hand one audio chunk to the page, unless this turn's speech has ended. Checked under
+            the same lock stop/cancel use, so no chunk can slip out after a stop."""
+            with self._pcm_gate:
+                if speech_stale() or not pcm:
+                    return False
+                now = time.time()
+                dur = len(pcm) / 48000.0
+                # The page starts a fresh run of audio 180 ms ahead to avoid stutter.
+                start = max(getattr(self, '_tts_playback_until', 0.0), now + (0.18 if now >= getattr(self, '_tts_playback_until', 0.0) else 0.0))
+                self._tts_playback_until = start + dur
+                tts_state["emitted"] = True
+                self._note_spoken(start, start + dur, phrase)
+                self._note_reference(pcm, start)
+                self._emit("jarvis_pcm_audio_chunk", {
+                    "audio": base64.b64encode(pcm).decode("ascii"),
+                    "sample_rate": 24000,
+                    "text": text,
+                    "turn_id": tts_turn_id,
+                    "seg": seg,
+                })
+            self._log_first_audio("first PCM chunk handed to the page audio queue (queued audio)")
+            return True
+
         def tts_synthesis_worker():
-            def check_interrupted():
-                return is_turn_stale()
-
-            stream_completed_cleanly = False
-            streamed_any = False
-            active_clause = [""]
-            consumed_clauses = []
-            total_ws_audio_dur = [0.0]
-
-            def on_clause_sent(chunk_text: str):
-                active_clause[0] = chunk_text
-                consumed_clauses.append(chunk_text)
-                if chunk_text and len(chunk_text.strip()) > 3:
-                    self._recent_agent_responses.append(chunk_text.strip())
-                    while len(self._recent_agent_responses) > 35:
-                        self._recent_agent_responses.pop(0)
-
-            if fish_stream_available:
-                try:
-                    self._tts_speaking = True
-                    pcm_stream = self._voice.stream_fish_audio_pcm(
-                        tts_text_queue,
-                        is_interrupted_fn=check_interrupted,
-                        on_clause_sent=on_clause_sent
-                    )
-                    pcm_coalesce_buffer = bytearray()
-                    coalesce_text = ""
-                    min_chunk_bytes = 4800  # ~100ms at 24kHz 16-bit mono
-
-                    for pcm_bytes, sample_rate in pcm_stream:
-                        if check_interrupted():
-                            break
-                        if not pcm_bytes:
-                            continue
-                        streamed_any = True
-                        pcm_coalesce_buffer.extend(pcm_bytes)
-                        if active_clause[0]:
-                            coalesce_text = active_clause[0]
-                            active_clause[0] = ""
-
-                        if len(pcm_coalesce_buffer) >= min_chunk_bytes:
-                            tts_state["emitted"] = True
-                            out_pcm = bytes(pcm_coalesce_buffer)
-                            pcm_coalesce_buffer.clear()
-                            chunk_dur = len(out_pcm) / float(sample_rate * 2)
-                            total_ws_audio_dur[0] += chunk_dur
-                            chunk_start = max(getattr(self, '_tts_playback_until', 0.0), time.time())
-                            self._tts_playback_until = chunk_start + chunk_dur
-                            print(f"[desktop] Handoff: Emitting WebSocket PCM chunk ({len(out_pcm)} bytes, {sample_rate}Hz, turn={tts_turn_id}, dur={chunk_dur:.2f}s)")
-                            self._emit("jarvis_pcm_audio_chunk", {
-                                "audio": base64.b64encode(out_pcm).decode("ascii"),
-                                "sample_rate": sample_rate,
-                                "text": coalesce_text,
-                                "turn_id": tts_turn_id,
-                            })
-                            coalesce_text = ""
-
-                    # Flush trailing audio
-                    if pcm_coalesce_buffer and not check_interrupted():
-                        tts_state["emitted"] = True
-                        out_pcm = bytes(pcm_coalesce_buffer)
-                        pcm_coalesce_buffer.clear()
-                        chunk_dur = len(out_pcm) / float(sample_rate * 2)
-                        total_ws_audio_dur[0] += chunk_dur
-                        chunk_start = max(getattr(self, '_tts_playback_until', 0.0), time.time())
-                        self._tts_playback_until = chunk_start + chunk_dur
-                        print(f"[desktop] Handoff: Emitting trailing WebSocket PCM chunk ({len(out_pcm)} bytes, {sample_rate}Hz, turn={tts_turn_id}, dur={chunk_dur:.2f}s)")
-                        self._emit("jarvis_pcm_audio_chunk", {
-                            "audio": base64.b64encode(out_pcm).decode("ascii"),
-                            "sample_rate": sample_rate,
-                            "text": coalesce_text,
-                            "turn_id": tts_turn_id,
-                        })
-
-                    if not check_interrupted() and streamed_any:
-                        stream_completed_cleanly = True
-                except Exception as ws_err:
-                    print(f"[desktop] Fish Audio live WebSocket TTS failed: {ws_err}; falling back to narrate...")
-
-            # If streaming was unavailable or failed mid-stream, drain remaining items via pipelined fallback narrate
-            if not stream_completed_cleanly and not check_interrupted():
-                print(f"[desktop] Handoff: Entering fallback narrate loop (streamed_any={streamed_any}, turn={tts_turn_id})")
-                loop_deadline = time.time() + 300.0  # 5-minute window prevents premature cutoff on long answers
-                pending_sentences = []
-                if not streamed_any:
-                    pending_sentences.extend(consumed_clauses)
-                else:
-                    # In-flight clause recovery: deduce which clauses completed based on audio duration
-                    remaining_audio = total_ws_audio_dur[0]
-                    for idx, cl in enumerate(consumed_clauses):
-                        words = len(cl.split())
-                        est_cl_dur = max(1.0, words * 0.35)
-                        if remaining_audio >= est_cl_dur * 0.65:
-                            remaining_audio -= est_cl_dur
-                        else:
-                            # Clause was not fully completed before drop; re-queue it and all subsequent clauses
-                            pending_sentences.extend(consumed_clauses[idx:])
-                            break
-
-                # Pipelined 1-ahead sentence synthesis producer thread
-                prefetch_queue = queue.Queue(maxsize=2)
-                producer_stop = threading.Event()
-
-                def fallback_producer():
-                    while not check_interrupted() and not producer_stop.is_set() and time.time() < loop_deadline:
-                        if pending_sentences:
-                            item = pending_sentences.pop(0)
-                        else:
-                            try:
-                                item = tts_text_queue.get(timeout=0.2)
-                            except queue.Empty:
-                                continue
-                            tts_text_queue.task_done()
-
-                        if item is None:
-                            prefetch_queue.put(None)
-                            break
-
-                        sentence = item
-                        if not sentence or len(sentence.strip()) <= 2:
-                            continue
-
-                        clean_sent = self._voice._sanitize_text_for_speech(sentence) if self._voice else sentence
-                        if not clean_sent or check_interrupted():
-                            continue
-
-                        self._tts_speaking = True
-                        self._recent_agent_responses.append(clean_sent.strip())
-                        while len(self._recent_agent_responses) > 35:
-                            self._recent_agent_responses.pop(0)
-
-                        print(f"[desktop] Handoff: Fallback narrating sentence: '{clean_sent[:50]}...'")
-                        audio_bytes = self._voice.narrate(clean_sent)
-                        if not check_interrupted() and audio_bytes:
-                            pcm_bytes = self._decode_audio_to_pcm(audio_bytes)
-                            prefetch_queue.put((pcm_bytes, audio_bytes, clean_sent))
-                        elif check_interrupted():
-                            break
-
-                producer_thread = threading.Thread(target=fallback_producer, daemon=True)
-                producer_thread.start()
-
-                while not check_interrupted() and time.time() < loop_deadline:
+            voice = self._voice
+            report = tts_state["report"]
+            fish_ok = fish_stream_available
+            fallback_ok = voice.fallback_voice_available() if hasattr(voice, "fallback_voice_available") else False
+            unspoken = []
+            seg = -1
+            for phrase in tts_text_queue.iter(speech_stale):
+                clean = voice._sanitize_text_for_speech(phrase)
+                if not clean or len(clean) < 2:
+                    continue
+                seg += 1
+                self._tts_speaking = True
+                if fish_ok:
+                    got, buf, first = 0, bytearray(), True
                     try:
-                        data = prefetch_queue.get(timeout=0.2)
-                    except queue.Empty:
-                        if not producer_thread.is_alive():
-                            break
+                        for pcm in voice.fish_phrase_pcm(clean, is_stale=speech_stale):
+                            got += len(pcm)
+                            buf.extend(pcm)
+                            if len(buf) >= 4800:  # ~100 ms per chunk keeps page scheduling smooth
+                                emit_pcm(bytes(buf), seg, clean if first else "", clean)
+                                first = False
+                                buf.clear()
+                        if buf:
+                            emit_pcm(bytes(buf), seg, clean if first else "", clean)
+                        report["fish"] += 1
                         continue
-
-                    if data is None:
-                        prefetch_queue.task_done()
-                        tts_audio_queue.put(None)
-                        break
-
-                    pcm_bytes, audio_bytes, sentence = data
-                    prefetch_queue.task_done()
-
-                    if check_interrupted():
-                        break
-
-                    try:
-                        if pcm_bytes:
-                            tts_state["emitted"] = True
-                            chunk_dur = len(pcm_bytes) / float(24000 * 2)
-                            chunk_start = max(getattr(self, '_tts_playback_until', 0.0), time.time())
-                            self._tts_playback_until = chunk_start + chunk_dur
-                            print(f"[desktop] Handoff: Emitting fallback PCM chunk ({len(pcm_bytes)} bytes, turn={tts_turn_id}, dur={chunk_dur:.2f}s)")
-                            self._emit("jarvis_pcm_audio_chunk", {
-                                "audio": base64.b64encode(pcm_bytes).decode("ascii"),
-                                "sample_rate": 24000,
-                                "text": sentence,
-                                "turn_id": tts_turn_id,
-                            })
-                        else:
-                            self._emit("jarvis_stop_pcm", {})
-                            is_wav = audio_bytes.startswith(b"RIFF")
-                            suffix = ".wav" if is_wav else ".mp3"
-                            tts_state["emitted"] = True
-                            dur = max(2.0, len(audio_bytes) / 32000.0)
-                            chunk_start = max(getattr(self, '_tts_playback_until', 0.0), time.time())
-                            self._tts_playback_until = chunk_start + dur + 0.5
-                            print(f"[desktop] Handoff: Playing fallback audio natively ({len(audio_bytes)} bytes)")
-                            self._play_audio_natively(audio_bytes, suffix=suffix, wait=True)
-                    except Exception as e:
-                        print(f"[desktop] TTS synthesis pipeline error: {e}")
-
-                producer_stop.set()
-                producer_thread.join(timeout=2.0)
-
-            try:
-                tts_audio_queue.put_nowait(None)
-            except Exception:
-                pass
-            # Add room acoustic decay padding after all queued sentences finish
-            self._tts_playback_until = max(getattr(self, '_tts_playback_until', 0.0), time.time()) + 0.6
-
-        def tts_playback_worker():
-            while True:
-                item = tts_audio_queue.get()
-                if item is None:
-                    tts_audio_queue.task_done()
-                    break
-                try:
-                    turn = item.get("turn_id")
-                    with self._tts_turn_lock:
-                        if self._tts_turn_id != turn:
+                    except FishPhraseError as err:
+                        fish_ok = False
+                        got = max(got, err.received_bytes)
+                        report["fish_error"] = str(err)
+                        if speech_stale():
+                            break
+                        if got and spoken_fraction_ok(got / 48000.0, clean):
+                            if buf:
+                                emit_pcm(bytes(buf), seg, "", clean)
+                            report["resumed_at"] = seg + 1
+                            print(f"[desktop] Fish Audio failed after phrase {seg + 1} was mostly heard ({err}); "
+                                  f"continuing from the next phrase in the fallback voice.")
                             continue
-                    self._tts_speaking = True
-                    tts_state["emitted"] = True
-                    # Emit to UI immediately
-                    self._emit("jarvis_audio_chunk", {
-                        "audio": item["audio_b64"],
-                        "text": item["sentence"],
-                        "turn_id": turn,
-                        "native_played": True,
-                    })
-                    # Play natively on Linux speakers and wait for sentence to finish.
-                    # Subsequent sentence is already pre-synthesized and starts within <50ms!
-                    self._play_audio_natively(item["audio_bytes"], suffix=item["suffix"], wait=True)
-                except Exception as e:
-                    print(f"[desktop] TTS playback pipeline error: {e}")
-                finally:
-                    tts_audio_queue.task_done()
+                        # Too little of this phrase was heard: drop its partial audio, say it again.
+                        self._emit("jarvis_drop_segment", {"turn_id": tts_turn_id, "seg": seg})
+                        report["resumed_at"] = seg
+                        print(f"[desktop] Fish Audio failed during phrase {seg + 1} ({err}); "
+                              f"repeating that phrase in the fallback voice.")
+                if speech_stale():
+                    break
+                pcm = voice.fallback_pcm(clean) if fallback_ok else None
+                if pcm and emit_pcm(pcm, seg, clean, clean):
+                    report["fallback"] += 1
+                elif not speech_stale():
+                    unspoken.append(clean)
+                    report["unspoken"] += 1
+            if unspoken and not speech_stale():
+                # No server-side voice at all: the page's own speech voice reads what is left.
+                self._emit("jarvis_tts_browser_fallback", {"text": " ".join(unspoken), "turn_id": tts_turn_id})
+            if tts_state["emitted"]:
+                # Room acoustic decay after the last queued phrase
+                self._tts_playback_until = max(getattr(self, '_tts_playback_until', 0.0), time.time()) + 0.6
 
         synth_thread = None
-        playback_thread = None
         if self._voice and not getattr(self, '_voice_muted', False):
-            synth_thread = threading.Thread(target=tts_synthesis_worker, daemon=True)
-            playback_thread = threading.Thread(target=tts_playback_worker, daemon=True)
+            synth_thread = threading.Thread(target=tts_synthesis_worker, daemon=True, name=f"tts-turn-{tts_turn_id}")
             synth_thread.start()
-            playback_thread.start()
 
         def queue_spoken_text(text: str):
             """Queue complete natural phrases, never individual LLM tokens."""
@@ -3596,36 +3836,36 @@ class JarvisAPI:
                 return
             prefix_filter.feed(chunk)
 
-        print(f"[TIMING] LLM request sent: +{(time.time() - t0)*1000.0:.1f}ms")
         result = None
-        for attempt in (1, 2):
+        if preset_text is not None:
+            on_token(preset_text)
+            result = {"text": preset_text, "error": False, "mode": "advisor", "engine": "local_tool"}
+        else:
+            print(f"[TIMING] LLM request sent: +{(time.time() - t0)*1000.0:.1f}ms")
+            # The budget runs from the start of the turn (end of speech / submit), so time spent
+            # routing the request counts; a model always gets a fair few seconds to start.
+            left = CHAT_TURN_BUDGET_S - max(0.0, time.time() - t0)
+            deadline = time.monotonic() + max(6.0, left)
             try:
-                result = self._voice.chat(question, None, on_token=on_token, image_path=image_path)
-                if result and not result.get("error") and (result.get("text") or sent_count > 0):
-                    break
+                result = self._voice.chat(question, None, on_token=on_token, image_path=image_path, deadline=deadline)
             except Exception as e:
-                print(f"[desktop] Voice chat execution attempt {attempt} error: {e}")
-                result = {"text": "", "error": True, "error_msg": str(e), "mode": "advisor"}
-
-            if attempt == 1:
-                # Emit graceful retry-with-notice safety net
-                sal = self._voice.memory.get_salutation() if (self._voice and hasattr(self._voice, 'memory')) else "Sir"
-                notice_msg = f"Having some trouble on my end, retrying, {sal}..."
-                print(f"[desktop] {notice_msg}")
-                self._emit("jarvis_stt_interim", {"text": f"⚡ {notice_msg}"})
-                if self._voice:
-                    self._voice.groq_rate_limited = False
-                    self._voice.nvidia_rate_limited = False
-                time.sleep(0.4)
+                print(f"[desktop] Voice chat error: {type(e).__name__}")
+                result = {"text": "", "error": True, "mode": "advisor"}
 
         if not result or result.get("error") or not result.get("text"):
+            if is_turn_stale():
+                return
             sal = self._voice.memory.get_salutation() if (self._voice and hasattr(self._voice, 'memory')) else "Sir"
-            err_msg = result.get("error_msg", "") if result else ""
+            report = list(getattr(self._voice, "last_chat_report", []) or [])
+            print(f"[desktop] No chat model answered ({(time.time() - t0):.1f}s into the turn): {report}")
             result = {
-                "text": f"Apologies, {sal}. I encountered network difficulty processing your query. Please stand by or retry.",
+                "text": provider_outage_message(report, sal),
                 "error": True,
-                "mode": "advisor"
+                "mode": "advisor",
+                "engine": "none",
             }
+            # Nothing was streamed: show and say the explanation like any answer.
+            on_token(result["text"])
 
         prefix_filter.flush()
 
@@ -3720,16 +3960,8 @@ class JarvisAPI:
                             self._recent_agent_responses.pop(0)
                         tts_text_queue.put(s_clean)
 
-        if synth_thread:
-            # Let the pipelined workers drain the queue cleanly in the background.
-            tts_text_queue.put(None)
-            # Only trigger browser synthetic fallback if Fish Audio is completely unconfigured
-            fish_configured = bool(self._voice and getattr(self._voice, "fish_audio_available", False))
-            if not fish_configured:
-                synth_thread.join(timeout=2.0)
-                if not tts_state["emitted"] and result.get("text") and not is_turn_stale():
-                    fallback_text = self._voice._sanitize_text_for_speech(result.get("text", "")) if self._voice else result.get("text", "")
-                    self._emit("jarvis_tts_browser_fallback", {"text": fallback_text, "turn_id": tts_turn_id})
+        # No more phrases: the speech worker finishes what it has.
+        tts_text_queue.close()
 
         # Record full assembled response text into self._recent_agent_responses for full-utterance echo matching
         full_resp_text = (result.get("text") or "").strip()
@@ -3748,6 +3980,7 @@ class JarvisAPI:
 
         print(f"[desktop] Emitting jarvis_answer (turn={tts_turn_id}, text_len={len(result.get('text', ''))})")
         self._emit("jarvis_answer", {
+            "speech_cut": tts_turn_id in self._speech_cut_turns,
             "text": result.get("text", "Done."),
             "audio": None,
             "rate_limited": result.get("rate_limited", False),
@@ -3794,11 +4027,6 @@ class JarvisAPI:
                     synth_thread.join(timeout=300.0)
                 except Exception:
                     pass
-            if playback_thread:
-                try:
-                    playback_thread.join(timeout=300.0)
-                except Exception:
-                    pass
 
             with self._tts_turn_lock:
                 if self._tts_turn_id != tts_turn_id:
@@ -3839,6 +4067,8 @@ class JarvisAPI:
 
             # Mark TTS finished and set acoustic decay buffer
             self._tts_speaking = False
+            if self._active_reply:
+                self._active_reply["last_activity"] = time.time()
             self._tts_playback_until = max(getattr(self, '_tts_playback_until', 0.0), time.time() + 1.5)
             if hasattr(self, '_shared_audio_queue'):
                 while True:
@@ -3849,7 +4079,7 @@ class JarvisAPI:
             if not getattr(self, '_voice_muted', False):
                 self._start_follow_up_window()
 
-        if synth_thread or playback_thread:
+        if synth_thread:
             threading.Thread(target=_await_speech_completion_and_open_mic, daemon=True).start()
         else:
             with self._turn_events_lock:
@@ -4457,26 +4687,7 @@ class JarvisAPI:
                 pass
         return {"success": True, "aborted": True}
 
-    def cancel_playback(self):
-        """Immediately abort active TTS audio playback (instant barge-in)."""
-        was_speaking = getattr(self, '_tts_speaking', False) or (time.time() < getattr(self, '_tts_playback_until', 0.0))
-        self._tts_speaking = False
-        with self._tts_turn_lock:
-            self._tts_turn_id += 1
-        self._active_tts_turn_abort.set()
-        self._tts_playback_until = 0.0
-        with self._turn_events_lock:
-            for ev in self._turn_playback_events.values():
-                ev.set()
-            self._turn_playback_events.clear()
-        self._emit("jarvis_stop_pcm", {})
-        if was_speaking:
-            self._emit("jarvis_interrupt_speech", {})
-        if hasattr(self, '_voice') and self._voice:
-            try:
-                self._voice.interrupt()
-            except Exception:
-                pass
+    def _kill_native_players(self):
         with self._native_procs_lock:
             for p in self._active_native_procs:
                 try:
@@ -4492,16 +4703,48 @@ class JarvisAPI:
             except Exception:
                 pass
             self._current_tts_proc = None
+
+    def cancel_playback(self):
+        """Abort the reply in progress entirely: its speech AND its remaining text (barge-in with
+        a new request, or a correction). Late text and audio of that turn are discarded."""
+        was_speaking = getattr(self, '_tts_speaking', False) or (time.time() < getattr(self, '_tts_playback_until', 0.0))
+        self._tts_speaking = False
+        with self._pcm_gate:
+            with self._tts_turn_lock:
+                old_turn = self._tts_turn_id
+                self._tts_turn_id += 1
+            self._active_tts_turn_abort.set()
+            self._tts_playback_until = 0.0
+            self._emit("jarvis_stop_pcm", {"turn_id": old_turn, "superseded": True})
+        with self._turn_events_lock:
+            for ev in self._turn_playback_events.values():
+                ev.set()
+            self._turn_playback_events.clear()
+        if was_speaking:
+            self._emit("jarvis_interrupt_speech", {})
+        items = self._native_items
+        if items is not None:
+            items["cut"] = True
+        if hasattr(self, '_voice') and self._voice:
+            try:
+                self._voice.interrupt()
+            except Exception:
+                pass
+        self._kill_native_players()
+        self._clear_reference_after(time.time())
         if hasattr(self, '_shared_audio_queue'):
             while True:
                 try:
                     self._shared_audio_queue.get_nowait()
                 except (queue.Empty, AttributeError):
                     break
-        if getattr(self, '_active_tts_text_queue', None):
+        feed = getattr(self, '_active_tts_text_queue', None)
+        if isinstance(feed, _PhraseFeed):
+            feed.close()
+        elif feed is not None:
             while True:
                 try:
-                    self._active_tts_text_queue.get_nowait()
+                    feed.get_nowait()
                 except (queue.Empty, AttributeError):
                     break
         self._active_tts_turn_abort = threading.Event()
@@ -4582,12 +4825,25 @@ class JarvisAPI:
                     break
         return {"success": True, "status": "stopped"}
 
+    def set_conversation_mode(self, enabled):
+        if enabled:
+            engine = getattr(self, "_wake_engine", None)
+            if not engine or not engine.hardware_mic_available or not engine.running:
+                return {"error": "Microphone is not ready. Check the Windows input device and try again."}
+            self.set_voice_mute(False)
+        self._conversation_mode = bool(enabled)
+        if not enabled:
+            self._follow_up_expires = self._wake_window_expires = 0.0
+        return {"enabled": self._conversation_mode}
+
     def get_voice_mute(self):
         """Returns the current voice mute status."""
         return {"muted": getattr(self, '_voice_muted', False)}
 
     def set_voice_mute(self, muted: bool):
         """Enable or disable voice mute state across all voice loops and engines."""
+        if muted:
+            self._conversation_mode = False
         self._voice_muted = bool(muted)
         if self._voice_muted:
             if getattr(self, '_wake_engine', None):
@@ -4596,7 +4852,7 @@ class JarvisAPI:
                 except Exception as e:
                     print(f"[desktop] Error muting wake engine: {e}")
             self.stop_background_voice_listener()
-            self.cancel_playback()
+            self.silence_speech("mute")  # speech stops; the reply's text still appears
             self._follow_up_active = False
             self._follow_up_expires = 0.0
             self._wake_window_expires = 0.0
@@ -4640,7 +4896,13 @@ class JarvisAPI:
         print("[desktop] Background voice listener activated via unified microphone pipeline.")
 
         ambient_energy = 150.0
+        # Energy the mic hears while J.A.R.V.I.S. talks (his own voice through the speakers).
+        # Barge-in speech has to stand clearly above it; kept across replies.
+        playback_energy = getattr(self, '_playback_mic_energy', 900.0)
         is_speaking = False
+        capture_during_playback = False
+        capture_t0 = 0.0
+        last_voiced_t = 0.0
         speech_start_count = 0
         silence_chunks = 0
         pcm_buffer = []
@@ -4650,24 +4912,32 @@ class JarvisAPI:
         cfg_pipeline = getattr(self, '_cfg', {}).get("audio_pipeline", {}) if hasattr(self, '_cfg') else {}
         hangover_ms = cfg_pipeline.get("speech_hangover_ms", 1800)
         silence_hangover_chunks = max(12, hangover_ms // 80)     # ~1800ms trailing pause for natural pauses
+        barge_hangover_chunks = 6        # ~480ms: interruptions are short ("stop", "skip this")
         max_turn_chunks = 140            # ~11s safety ceiling
+        max_barge_chunks = 60            # ~4.8s: longer captures during playback are echo or room chatter
         pre_roll_limit = 12              # ~960ms preserves the first syllable
+
+        # Opt-in diagnostics: per-chunk energy vs threshold, kept in memory only.
+        trace = [] if os.environ.get("JARVIS_VAD_TRACE") else None
+        self._vad_trace = trace
+
+        def _dispatch(captured: bytes, during_playback: bool, t_end: float, t_start: float):
+            if len(captured) < 12000:
+                if not during_playback:
+                    self._emit("jarvis_speech_ended", {})
+                return
+            if not during_playback:
+                self._emit("jarvis_transcribing", {"duration": len(captured) / 32000.0})
+            threading.Thread(
+                target=self._process_captured_speech,
+                args=(captured,),
+                kwargs={"during_playback": during_playback, "t_speech_end": t_end, "t_capture_start": t_start},
+                daemon=True,
+            ).start()
 
         try:
             while getattr(self, '_bg_voice_active', False):
-                # Never record J.A.R.V.I.S.'s own TTS as a new command.
-                if getattr(self, '_tts_speaking', False) or time.time() < getattr(self, '_tts_playback_until', 0.0):
-                    pcm_buffer.clear(); pre_roll.clear()
-                    is_speaking = False; silence_chunks = 0; speech_start_count = 0
-                    # Actively drain shared audio queue to discard audio recorded during playback / decay
-                    if hasattr(self, '_shared_audio_queue'):
-                        while True:
-                            try:
-                                self._shared_audio_queue.get_nowait()
-                            except (queue.Empty, AttributeError):
-                                break
-                    time.sleep(0.04)
-                    continue
+                playing = bool(getattr(self, '_tts_speaking', False) or time.time() < getattr(self, '_tts_playback_until', 0.0))
 
                 raw_chunk = None
                 try:
@@ -4690,11 +4960,30 @@ class JarvisAPI:
                 if len(pre_roll) > pre_roll_limit:
                     pre_roll.pop(0)
 
+                ref_level, ref_known = self._reference_level(time.time())
                 if not is_speaking:
-                    ambient_energy = 0.985 * ambient_energy + 0.015 * energy
+                    if playing:
+                        playback_energy = 0.92 * playback_energy + 0.08 * energy
+                        self._playback_mic_energy = playback_energy
+                    else:
+                        ambient_energy = 0.985 * ambient_energy + 0.015 * energy
 
-                # Voice activity threshold: reject ambient room noise (~200-480) and require genuine vocal acoustic energy (620+)
-                threshold = max(620.0, ambient_energy * 1.8 + 80.0)
+                # Voice activity threshold: reject ambient room noise (~200-480) and require genuine vocal acoustic energy (620+).
+                # While J.A.R.V.I.S. speaks, the operator must be clearly louder than his voice in the mic.
+                # When we know what the speakers are playing, the bar follows his voice syllable by
+                # syllable (so the operator is heard in his pauses); otherwise it follows the
+                # average loudness of his voice in the mic.
+                if playing or (is_speaking and capture_during_playback):
+                    if ref_known:
+                        threshold = max(700.0, ambient_energy * 1.8 + 80.0,
+                                        self._echo_coupling * ref_level * 2.0 + 150.0)
+                    else:
+                        threshold = max(900.0, playback_energy * 2.2 + 150.0, ambient_energy * 1.8 + 80.0)
+                else:
+                    if getattr(self, '_conversation_mode', False):
+                        threshold = max(180.0, ambient_energy * 1.65 + 35.0)
+                    else:
+                        threshold = max(620.0, ambient_energy * 1.8 + 80.0)
                 # Push-to-Talk Exclusive Priority: completely mute and reset background listener
                 if getattr(self, '_ptt_active', False) or (hasattr(self, '_mic_proc') and self._mic_proc and self._mic_proc.poll() is None):
                     is_speaking = False
@@ -4710,17 +4999,35 @@ class JarvisAPI:
                     continue
 
                 speech = energy > threshold
+                # Learn how loud his voice is in the mic only from chunks that are his voice alone
+                # (below the bar, nobody being captured); chunks with the operator in them would
+                # teach it to ignore the operator. The 2x margin lets it catch up when the
+                # speakers get louder.
+                if (playing and ref_known and ref_level > 400.0 and not speech and not is_speaking
+                        and speech_start_count == 0):
+                    ratio = min(3.0, max(0.005, energy / ref_level))
+                    self._echo_coupling = 0.92 * self._echo_coupling + 0.08 * ratio
+                if trace is not None:
+                    trace.append((time.time(), round(energy), round(threshold), round(ref_level), ref_known,
+                                  playing, is_speaking, round(self._echo_coupling, 3)))
+                    if len(trace) > 4000:
+                        del trace[:2000]
                 if speech:
                     speech_start_count += 1
                     silence_chunks = 0
+                    last_voiced_t = time.time()
                     if not is_speaking and speech_start_count >= 3:
                         is_speaking = True
+                        capture_during_playback = playing
+                        capture_t0 = time.time() - 0.08 * (speech_start_count - 1)  # first voiced chunk (pre-roll is older)
                         pcm_buffer = list(pre_roll)
                         print(
                             f"[voice listener] Voice detected (Energy: {energy:.1f} > "
                             f"Threshold: {threshold:.1f}) -> LISTENING"
+                            + (" [during playback: interruptions only]" if playing else "")
                         )
-                        self._emit("jarvis_speech_started", {})
+                        if not playing:
+                            self._emit("jarvis_speech_started", {})
                     if is_speaking:
                         pcm_buffer.append(raw_chunk)
                 else:
@@ -4728,7 +5035,10 @@ class JarvisAPI:
                     if is_speaking:
                         pcm_buffer.append(raw_chunk)
                         silence_chunks += 1
-                        if silence_chunks >= silence_hangover_chunks:
+                        hangover = barge_hangover_chunks if capture_during_playback else silence_hangover_chunks
+                        if not capture_during_playback and getattr(self, "_conversation_mode", False):
+                            hangover = min(hangover, 10)
+                        if silence_chunks >= hangover:
                             is_speaking = False
                             captured_pcm = b"".join(pcm_buffer)
                             pcm_buffer = []
@@ -4738,16 +5048,10 @@ class JarvisAPI:
                                 f"[voice listener] Speech completed. "
                                 f"Captured {duration_sec:.1f}s of audio. Transcribing immediately..."
                             )
-                            if len(captured_pcm) >= 12000:
-                                self._emit("jarvis_transcribing", {"duration": duration_sec})
-                                threading.Thread(
-                                    target=self._process_captured_speech,
-                                    args=(captured_pcm,), daemon=True
-                                ).start()
-                            else:
-                                self._emit("jarvis_speech_ended", {})
+                            _dispatch(captured_pcm, capture_during_playback, last_voiced_t, capture_t0)
 
-                if is_speaking and len(pcm_buffer) >= max_turn_chunks:
+                ceiling = max_barge_chunks if capture_during_playback else max_turn_chunks
+                if is_speaking and len(pcm_buffer) >= ceiling:
                     print("[voice listener] Speech reached safety ceiling; transcribing current turn.")
                     is_speaking = False
                     captured_pcm = b"".join(pcm_buffer)
@@ -4755,11 +5059,7 @@ class JarvisAPI:
                     silence_chunks = 0
                     speech_start_count = 0
                     if captured_pcm:
-                        self._emit("jarvis_transcribing", {"duration": len(captured_pcm) / 32000.0})
-                        threading.Thread(
-                            target=self._process_captured_speech,
-                            args=(captured_pcm,), daemon=True
-                        ).start()
+                        _dispatch(captured_pcm, capture_during_playback, last_voiced_t or time.time(), capture_t0)
 
         except Exception as e:
             import traceback
@@ -4833,19 +5133,29 @@ class JarvisAPI:
 
         return False
 
-    def _process_captured_speech(self, pcm_bytes: bytes):
-        """Transcribe captured speech and trigger HUD / JarvisVoice response."""
+    def _is_echo_of_recent_speech(self, text: str, t_start: Optional[float], t_end: Optional[float]) -> bool:
+        """Did the mic just hear J.A.R.V.I.S. himself? Short phrases are compared with what the
+        speakers played while the operator was talking; longer ones with the general check."""
+        t_end = t_end or time.time()
+        t_start = t_start or (t_end - 4.0)
+        if is_recent_echo(text, self._spoken_between(t_start - 0.8, t_end + 0.3)):
+            return True
+        return self._check_is_self_echo(text)
+
+    def _process_captured_speech(self, pcm_bytes: bytes, during_playback: bool = False,
+                                 t_speech_end: Optional[float] = None, t_capture_start: Optional[float] = None):
+        """Transcribe captured speech and trigger HUD / JarvisVoice response.
+
+        during_playback: captured while J.A.R.V.I.S. was talking. Then only an interruption
+        ("stop", "skip this", "wait, just the afternoon") or a wake-word command is acted on;
+        anything else, and anything that is his own voice echoing back, is ignored."""
         # 0. Immediate guard: ignore completely if voice is muted
         if getattr(self, '_voice_muted', False):
             print("[voice listener] Background audio ignored: Voice is muted.")
             self._emit("jarvis_speech_ended", {})
             return
-
-        # 1. Ignore audio captured while TTS was playing back
-        if getattr(self, '_tts_speaking', False) or time.time() < getattr(self, '_tts_playback_until', 0.0):
-            print("[voice listener] Captured audio ignored: TTS audio was active during recording.")
-            self._emit("jarvis_speech_ended", {})
-            return
+        if not during_playback and self._is_jarvis_speaking():
+            during_playback = True  # he started talking while the operator was speaking
 
         # 1.1 Ignore audio if native mic (Push-to-Talk) is actively running or recently completed
         if getattr(self, '_ptt_active', False) or (hasattr(self, '_mic_proc') and self._mic_proc and self._mic_proc.poll() is None):
@@ -4855,7 +5165,8 @@ class JarvisAPI:
             print("[voice listener] Background audio ignored: Overlaps with recent Push-to-talk release.")
             return
 
-        wav_path = f"/tmp/jarvis_speech_{int(time.time()*1000)}.wav"
+        # Temp folder, not "/tmp": on Windows that resolves to <drive>:\\tmp, which usually doesn't exist.
+        wav_path = os.path.join(tempfile.gettempdir(), f"jarvis_speech_{int(time.time()*1000)}.wav")
         try:
             with wave.open(wav_path, 'wb') as wf:
                 wf.setnchannels(1)
@@ -4877,7 +5188,47 @@ class JarvisAPI:
             start_stt = time.time()
             text = self._transcribe_audio_fast(wav_path)
 
+            if text and during_playback:
+                # Words J.A.R.V.I.S. was saying that leaked into the capture ("11.30am. Wait,
+                # just the afternoon.") are not the operator's: judge only what is left.
+                said = self._spoken_between((t_capture_start or time.time()) - 1.5, (t_speech_end or time.time()) + 0.3)
+                own = strip_echo(text, said + list(self._recent_agent_responses[-3:]))
+                if not own:
+                    print(f"[voice listener] Own voice echo ignored during playback: '{text}'")
+                    return
+                if own != text.strip():
+                    print(f"[voice listener] Removed own words from the capture: '{text}' -> '{own}'")
+                    text = own
             if text:
+                it = classify_interruption(text, reply_active=during_playback or self._reply_is_recent())
+                if it.kind != INT_NONE:
+                    if self._is_echo_of_recent_speech(text, t_capture_start, t_speech_end):
+                        print(f"[voice listener] Own voice echo ignored (sounded like '{it.kind}'): '{text}'")
+                        return
+                    print(f"[voice listener] Interruption '{it.kind}' heard in {time.time() - start_stt:.2f}s: '{text}'")
+                    if self._handle_interruption(text, "voice", t_speech_end=t_speech_end,
+                                                 t_speech_start=t_capture_start):
+                        return
+
+                if during_playback:
+                    if self._check_is_self_echo(text):
+                        print(f"[voice listener] Own voice echo ignored during playback: '{text}'")
+                        return
+                    is_wake, matched = (self._wake_engine.check_stt_text_for_wake_or_aliases(text)
+                                        if getattr(self, '_wake_engine', None) else (False, ""))
+                    if not is_wake:
+                        m_fb = re.search(r'^(?:(?:hey|hi|yo|ok|okay)\s+)?(?:jarvis|jarv)\b', text, re.IGNORECASE)
+                        is_wake, matched = bool(m_fb), (m_fb.group(0) if m_fb else "")
+                    clean = re.sub(re.escape(matched), '', text, count=1, flags=re.IGNORECASE).strip(" ,.:;-") if is_wake else ""
+                    if is_wake and clean:
+                        print(f"[voice listener] Wake-word command during playback: '{clean}' (barge-in)")
+                        self._pending_voice_t_end = t_speech_end
+                        self.cancel_playback()
+                        self._emit("jarvis_voice_detected", {"text": clean, "raw": text})
+                    else:
+                        print(f"[voice listener] Speech during playback ignored (not an interruption): '{text}'")
+                    return
+
                 # 1.5 Utterance continuity / trailing connector check
                 prev_frag = getattr(self, '_pending_speech_fragment', None)
                 prev_frag_time = getattr(self, '_pending_speech_time', 0.0)
@@ -4907,27 +5258,15 @@ class JarvisAPI:
                     self._emit("jarvis_speech_ended", {})
                     return
 
-                # Check for explicit Stop commands first
-                stop_pattern = r'\b(?:stop|shut\s*up|be\s*quiet|quiet|hush|silence|cancel)\b'
-                if re.search(stop_pattern, text, re.IGNORECASE):
-                    print(f"[voice listener] Stop command detected: '{text}'")
-                    self.cancel_playback()
-                    self._emit("jarvis_stop_command", {"text": text})
-                    self._wake_window_expires = 0.0
-                    self._follow_up_expires = 0.0
-                    self._follow_up_active = False
-                    if getattr(self, '_wake_engine', None):
-                        try:
-                            self._wake_engine.cancel_follow_up_window()
-                        except Exception:
-                            pass
-                    return
+                # Stop / skip / corrections were handled above (as whole utterances only, so
+                # "what time does the bus stop?" reaches here as an ordinary request).
 
                 # Wake word patterns: J.A.R.V.I.S. + J.A.R.V.I.S. + natural addressing
                 # Explicit/natural assistant addressing. These are intentionally
                 # PREFIX-only so ordinary speech such as "my buddy called me"
                 now = time.time()
                 in_followup = (
+                    getattr(self, "_conversation_mode", False) or
                     now < getattr(self, '_follow_up_expires', 0.0)
                     or now < getattr(self, '_wake_window_expires', 0.0)
                     or (getattr(self, '_wake_engine', None) and self._wake_engine.is_in_follow_up())
@@ -4945,6 +5284,7 @@ class JarvisAPI:
                             self._wake_engine.cancel_follow_up_window()
                         except Exception:
                             pass
+                    self._pending_voice_t_end = t_speech_end
                     self._emit("jarvis_voice_detected", {"text": text, "raw": text})
                     return
 
@@ -4978,6 +5318,7 @@ class JarvisAPI:
 
                     if has_command:
                         print(f"[voice listener] Wake phrase matched ('{matched_phrase}')! Command: '{clean}'")
+                        self._pending_voice_t_end = t_speech_end
                         self._emit("jarvis_wake_word_detected", {"raw": text, "clean": clean, "phrase": matched_phrase})
                         self._emit("jarvis_voice_detected", {"text": clean, "raw": text})
                         self._wake_window_expires = now + 5.0
@@ -4989,6 +5330,8 @@ class JarvisAPI:
                     print(f"[voice listener] Ambient audio ignored (no wake phrase matched): '{text}'")
                     self._emit("jarvis_speech_ended", {})
             else:
+                if getattr(self, "_conversation_mode", False):
+                    self._emit("jarvis_voice_retry", {"message": "I heard audio but couldn’t make out the words. Try again."})
                 print("[voice listener] Audio transcribed to empty text.")
                 self._emit("jarvis_speech_ended", {})
 

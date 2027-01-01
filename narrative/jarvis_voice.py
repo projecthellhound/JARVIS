@@ -143,6 +143,50 @@ def _record_provider_failure(resp, provider: str, model=None) -> str:
         return f"undiagnosed ({type(exc).__name__})"
 
 
+class FishPhraseError(RuntimeError):
+    """Fish Audio failed while speaking one phrase; received_bytes of PCM had already arrived."""
+
+    def __init__(self, message: str, received_bytes: int = 0):
+        super().__init__(message)
+        self.received_bytes = int(received_bytes or 0)
+
+
+def pcm_from_audio(audio: bytes, sample_rate: int = 24000) -> Optional[bytes]:
+    """Decode WAV/MP3 bytes to 16-bit mono PCM at sample_rate (the browser speech path's format)."""
+    if not audio:
+        return None
+    if audio.startswith(b"RIFF"):
+        try:
+            import io
+            import wave
+            with wave.open(io.BytesIO(audio)) as wf:
+                if wf.getsampwidth() == 2 and wf.getnchannels() == 1 and wf.getframerate() == sample_rate:
+                    return wf.readframes(wf.getnframes())
+        except Exception:
+            pass
+    import shutil
+    if not shutil.which("ffmpeg"):
+        return None
+    try:
+        proc = subprocess.run(["ffmpeg", "-loglevel", "quiet", "-i", "pipe:0", "-f", "s16le", "-ar", str(sample_rate),
+                               "-ac", "1", "pipe:1"], input=audio, capture_output=True, timeout=10.0,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if proc.returncode == 0 and proc.stdout:
+            return proc.stdout
+    except Exception:
+        pass
+    return None
+
+
+# Longest a conversational turn waits for a chat model, all providers together.
+CHAT_TURN_BUDGET_S = 14.0
+# A provider must start answering within this long, or the next one is tried.
+CHAT_FIRST_TOKEN_S = 6.0
+# How long a provider that timed out or errored is tried last.
+PROVIDER_FAIL_MEMORY_S = 60.0
+_FISH_PHRASE_LOCK = threading.Lock()
+
+
 JARVIS_ADVISOR_PROMPT = """You are J.A.R.V.I.S. (Just A Rather Very Intelligent System) — the sophisticated, razor-sharp, dryly witty, and supremely capable AI executive assistant.
 
 CRITICAL IDENTITY & CREATOR PROVENANCE:
@@ -740,6 +784,9 @@ class JarvisVoice:
                 "error": True
             }
 
+        # `timeout` is the total time allowed: httpx timeouts apply per read, and a model
+        # that is still loading would otherwise cost the timeout twice (see the retry below).
+        t_end = time.monotonic() + float(timeout)
         try:
             url = f"{OLLAMA_URL}/api/generate"
             payload = {
@@ -780,9 +827,10 @@ class JarvisVoice:
                 if r.status_code == 200:
                     return {"text": r.json().get("response", "").strip(), "error": False}
         except Exception as e:
-            if timeout <= 5.0:
+            left = t_end - time.monotonic()
+            if timeout <= 5.0 or left < 3.0:
                 return {
-                    "text": f"System Notice: SLM request timed out ({e}), Sir.",
+                    "text": f"System Notice: SLM request timed out ({type(e).__name__}), Sir.",
                     "error": True
                 }
             try:
@@ -801,7 +849,7 @@ class JarvisVoice:
                             "num_ctx": 2048,
                         },
                     },
-                    timeout=min(timeout, 10.0),
+                    timeout=min(left, 10.0),
                 )
                 if r.status_code == 200:
                     return {"text": r.json().get("response", "").strip(), "error": False}
@@ -816,7 +864,7 @@ class JarvisVoice:
             "error": True
         }
 
-    def _ask_nvidia(self, prompt: str, system: str, max_tokens: int = 4096, on_token: callable = None, image_path: str = None, timeout: Optional[float] = None, task_hint: Optional[str] = None, model: Optional[str] = None) -> tuple[str, bool]:
+    def _ask_nvidia(self, prompt: str, system: str, max_tokens: int = 4096, on_token: callable = None, image_path: str = None, timeout: Optional[float] = None, task_hint: Optional[str] = None, model: Optional[str] = None, deadline: Optional[float] = None) -> tuple[str, bool]:
         """
         Ask NVIDIA NIM API with real-time SSE streaming support and dynamic model routing.
         Returns (response_text, rate_limited).
@@ -868,6 +916,11 @@ class JarvisVoice:
         candidate_models = responsive or candidate_models
         for model_name in candidate_models:
             full_response = []
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining < 0.8:
+                    break
+                timeout = min(timeout if timeout is not None else CHAT_FIRST_TOKEN_S, remaining)
             try:
                 headers = {
                     "Authorization": f"Bearer {self.nvidia_key}",
@@ -1015,7 +1068,7 @@ class JarvisVoice:
             print(f"[jarvis_voice] Gemini error: {e}")
             return "", False
 
-    def _ask_groq(self, prompt: str, system: str, max_tokens: int = 4096, on_token: callable = None, timeout: Optional[float] = None) -> tuple[str, bool]:
+    def _ask_groq(self, prompt: str, system: str, max_tokens: int = 4096, on_token: callable = None, timeout: Optional[float] = None, deadline: Optional[float] = None) -> tuple[str, bool]:
         """
         Ask Groq LPU inference API with OpenAI-compatible SSE streaming.
         Returns (response_text, rate_limited).
@@ -1034,6 +1087,11 @@ class JarvisVoice:
         for model in models_to_try:
             if not model:
                 continue
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining < 0.8:
+                    break
+                groq_timeout = min(timeout if timeout is not None else CHAT_FIRST_TOKEN_S, remaining)
             payload = {
                 "model": model,
                 "messages": [
@@ -1093,7 +1151,10 @@ class JarvisVoice:
                     self.groq_model = model
                     return text, False
             except Exception as e:
-                print(f"[jarvis_voice] Groq streaming error with {model}: {e}")
+                print(f"[jarvis_voice] Groq streaming error with {model}: {type(e).__name__}")
+                if full_response:
+                    # Already shown and spoken: another model would repeat the answer.
+                    return "".join(full_response).strip(), False
                 continue
 
         return "", False
@@ -1189,14 +1250,19 @@ class JarvisVoice:
             return "llama-3.1-8b-instant" if tier_norm == "fast" else getattr(self, "groq_model", "qwen/qwen3.8-27b")
         return getattr(self, "slm_model", "qwen2.5:3b-instruct-q4_0")
 
-    def _ask_cloud(self, prompt: str, system: str, max_tokens: int = 4096, on_token: callable = None, image_path: str = None, timeout: Optional[float] = None, task_hint: Optional[str] = None) -> dict:
+    def _ask_cloud(self, prompt: str, system: str, max_tokens: int = 4096, on_token: callable = None, image_path: str = None, timeout: Optional[float] = None, task_hint: Optional[str] = None, deadline: Optional[float] = None) -> dict:
         """
         Try cloud LLMs in priority order based on primary_llm preference:
         If primary_llm == 'anthropic', Anthropic Claude runs first.
         If primary_llm == 'nvidia', NVIDIA NIM runs first (frontier Nemotron/vision reasoning).
         If primary_llm == 'groq', Groq LPU runs first.
-        If an engine is rate-limited or fails, it falls back seamlessly down the hierarchy.
-        Returns {text, rate_limited, engine}.
+        If an engine is rate-limited or fails, it falls back down the hierarchy.
+
+        deadline (time.monotonic()): the whole chain must START answering by then. Each provider
+        gets at most CHAT_FIRST_TOKEN_S (and never more than what is left) to begin. Once any
+        text has streamed to the operator, no other provider is asked: that would say the
+        answer twice. Why each provider failed is kept in self.last_chat_report.
+        Returns {text, rate_limited, engine, partial}.
         """
         primary = getattr(self, "primary_llm", "nvidia")
         if primary in ("anthropic", "claude"):
@@ -1208,35 +1274,110 @@ class JarvisVoice:
         else:
             engines = ["groq", "nvidia", "anthropic", "gemini"]
 
+        # A provider that just timed out or errored (in this turn's routing step, or the last
+        # turn) is tried after the others, so one dead provider doesn't cost every turn its
+        # full timeout. It is still tried if nothing else answers.
+        recent_fail = getattr(self, "_provider_failed_at", None)
+        if recent_fail is None:
+            recent_fail = self._provider_failed_at = {}
+        now_m = time.monotonic()
+        engines = sorted(engines, key=lambda e: now_m - recent_fail.get(e, -1e9) < PROVIDER_FAIL_MEMORY_S)
+
+        report = []
+        self.last_chat_report = report
+        streamed: list = []
+
+        def _tok(t):
+            streamed.append(t)
+            if on_token:
+                on_token(t)
+
+        sink = _tok if on_token else None
+        configured = {"anthropic": self.anthropic_available, "nvidia": self.nvidia_available,
+                      "groq": self.groq_available, "gemini": self.gemini_available}
+        cooling = {"anthropic": self.anthropic_rate_limited, "nvidia": self.nvidia_rate_limited,
+                   "groq": self.groq_rate_limited, "gemini": self.gemini_rate_limited}
+
         for eng in engines:
-            if eng == "anthropic" and self.anthropic_available and not self.anthropic_rate_limited and not image_path:
-                text, r_limited = self._ask_anthropic(prompt, system, max_tokens=max_tokens, on_token=on_token, timeout=timeout)
-                if r_limited:
-                    self.anthropic_rate_limited = True
-                elif text:
-                    return {"text": text, "rate_limited": False, "engine": "anthropic"}
-            elif eng == "nvidia" and self.nvidia_available and not self.nvidia_rate_limited:
-                text, r_limited = self._ask_nvidia(prompt, system, max_tokens=max_tokens, on_token=on_token, image_path=image_path, timeout=timeout, task_hint=task_hint)
-                if r_limited:
-                    self.nvidia_rate_limited = True
-                elif text:
-                    return {"text": text, "rate_limited": False, "engine": "nvidia"}
-            elif eng == "groq" and self.groq_available and not self.groq_rate_limited and not image_path:
-                text, r_limited = self._ask_groq(prompt, system, max_tokens=max_tokens, on_token=on_token, timeout=timeout)
-                if r_limited:
-                    self.groq_rate_limited = True
-                elif text:
-                    return {"text": text, "rate_limited": False, "engine": "groq"}
-            elif eng == "gemini" and self.gemini_available and not self.gemini_rate_limited:
-                text, r_limited = self._ask_gemini(prompt, system, max_tokens=max_tokens, on_token=on_token, image_path=image_path, timeout=timeout)
-                if r_limited:
-                    self.gemini_rate_limited = True
-                elif text:
-                    return {"text": text, "rate_limited": False, "engine": "gemini"}
+            if not configured.get(eng):
+                continue
+            if image_path and eng in ("anthropic", "groq"):
+                continue
+            if cooling.get(eng):
+                report.append({"provider": eng, "outcome": "rate_limited"})
+                continue
+            per_timeout = timeout
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining < 0.8:
+                    report.append({"provider": eng, "outcome": "out_of_time"})
+                    continue
+                per_timeout = min(timeout if timeout is not None else CHAT_FIRST_TOKEN_S, remaining)
+            t0 = time.monotonic()
+            try:
+                if eng == "anthropic":
+                    text, r_limited = self._ask_anthropic(prompt, system, max_tokens=max_tokens, on_token=sink, timeout=per_timeout)
+                elif eng == "nvidia":
+                    text, r_limited = self._ask_nvidia(prompt, system, max_tokens=max_tokens, on_token=sink, image_path=image_path, timeout=per_timeout, task_hint=task_hint, deadline=deadline)
+                elif eng == "groq":
+                    text, r_limited = self._ask_groq(prompt, system, max_tokens=max_tokens, on_token=sink, timeout=per_timeout, deadline=deadline)
+                else:
+                    text, r_limited = self._ask_gemini(prompt, system, max_tokens=max_tokens, on_token=sink, image_path=image_path, timeout=per_timeout)
+            except Exception as exc:
+                text, r_limited = "", False
+                print(f"[jarvis_voice] {eng} chat call failed ({type(exc).__name__})")
+            elapsed = time.monotonic() - t0
+            if r_limited:
+                setattr(self, f"{eng}_rate_limited", True)
+            if text:
+                recent_fail.pop(eng, None)
+                report.append({"provider": eng, "outcome": "ok", "seconds": round(elapsed, 2)})
+                return {"text": text, "rate_limited": False, "engine": eng, "partial": False}
+            if streamed:
+                # The provider failed after part of its answer was already shown and spoken.
+                partial = "".join(streamed).strip()
+                report.append({"provider": eng, "outcome": "partial", "seconds": round(elapsed, 2)})
+                return {"text": partial, "rate_limited": False, "engine": eng, "partial": True}
+            slow = per_timeout is not None and elapsed >= 0.85 * per_timeout
+            if not r_limited:
+                recent_fail[eng] = time.monotonic()
+            report.append({"provider": eng, "outcome": "rate_limited" if r_limited else ("timeout" if slow else "error"),
+                           "seconds": round(elapsed, 2)})
 
         # All exhausted or rate-limited
         rate_limited = (self.nvidia_rate_limited or self.groq_rate_limited or self.gemini_rate_limited or self.anthropic_rate_limited)
-        return {"text": "", "rate_limited": rate_limited, "engine": None}
+        return {"text": "", "rate_limited": rate_limited, "engine": None, "partial": False}
+
+    def _ask_slm_bounded(self, prompt: str, system: str, max_tokens: int, timeout: float, on_token=None) -> dict:
+        """The local model with a hard wall-clock limit (httpx limits each read, not the whole
+        request). If it has not started answering in time it is abandoned: anything it says
+        later is discarded. Once it has started, it is allowed to finish its answer."""
+        done = threading.Event()
+        box: dict = {}
+        abandoned = [False]
+
+        def tok(t):
+            if abandoned[0]:
+                return
+            box["streamed"] = True
+            on_token(t)
+
+        def run():
+            try:
+                box["res"] = self._ask_slm(prompt, system, max_tokens=max_tokens, timeout=timeout, num_ctx=8192,
+                                           on_token=tok if on_token else None)
+            except Exception as exc:
+                box["res"] = {"text": f"System Notice: SLM error ({type(exc).__name__})", "error": True}
+            done.set()
+
+        threading.Thread(target=run, daemon=True, name="slm-fallback").start()
+        if not done.wait(max(0.1, timeout)):
+            if box.get("streamed"):
+                done.wait()
+            else:
+                abandoned[0] = True
+                return {"text": "System Notice: SLM request timed out, Sir.", "error": True}
+        return box.get("res") or {"text": "", "error": True}
 
     def _sanitize_text_for_speech(self, text: str) -> str:
         """Sanitize text before TTS synthesis so underscores, markdown formatting, URLs, and symbols are spoken naturally."""
@@ -1538,6 +1679,156 @@ class JarvisVoice:
                 sender_thread.join(timeout=1.0)
 
 
+    def fish_phrase_pcm(self, text: str, is_stale=None, first_audio_timeout: float = 6.0):
+        """Speak ONE phrase as its own Fish Audio live session on the warm socket.
+
+        Yields 24 kHz 16-bit mono PCM as it is generated. One session per phrase gives
+        exact phrase boundaries, which "skip this" and resume-after-failure rely on; the
+        socket is reused, so each phrase costs a session start, not a new connection
+        (measured: first audio 0.42-0.64 s, generation well ahead of playback).
+
+        Raises FishPhraseError (with .received_bytes) when Fish fails part-way; stops
+        quietly when is_stale() turns true.
+        """
+        clean = self._sanitize_text_for_speech(text)
+        if not clean:
+            return
+        if not (self.fish_audio_available and self.fish_streaming_sdk_available and self.is_fish_ws_healthy()):
+            raise FishPhraseError("Fish Audio streaming unavailable", 0)
+        if msgpack is None:
+            raise FishPhraseError("msgpack missing", 0)
+        received = 0
+        # One live session at a time on the shared socket: a chat reply (page audio) and an
+        # agent line (native audio) can both be speaking, and two readers on one socket
+        # break it. A phrase takes well under a second to generate, so waiting is short.
+        lock = _FISH_PHRASE_LOCK
+        wait_until = time.monotonic() + 8.0
+        while not lock.acquire(timeout=0.05):
+            if is_stale is not None and is_stale():
+                return
+            if time.monotonic() > wait_until:
+                raise FishPhraseError("Fish socket busy", 0)
+        try:
+            yield from self._fish_phrase_locked(clean, is_stale, first_audio_timeout)
+        finally:
+            lock.release()
+
+    def _fish_phrase_locked(self, clean: str, is_stale, first_audio_timeout: float):
+        received = 0
+        try:
+            ws = self.get_warm_fish_ws(timeout=2.5)
+        except Exception as exc:
+            raise FishPhraseError(f"connect failed: {type(exc).__name__}", 0) from None
+        if ws is None:
+            raise FishPhraseError("no Fish socket", 0)
+        finished = False
+        try:
+            ws.send(msgpack.packb({"event": "start", "request": {
+                "text": "", "reference_id": self.fish_audio_voice_id, "format": "pcm", "sample_rate": 24000,
+                "latency": "low", "chunk_length": 100, "model": self.fish_audio_model}}))
+            ws.send(msgpack.packb({"event": "text", "text": clean}))
+            ws.send(msgpack.packb({"event": "flush"}))
+            ws.send(msgpack.packb({"event": "stop"}))
+            while True:
+                if is_stale is not None and is_stale():
+                    return
+                try:
+                    msg = ws.recv(timeout=first_audio_timeout if received == 0 else 8.0)
+                except TimeoutError:
+                    raise FishPhraseError("Fish Audio stopped sending audio", received) from None
+                data = None
+                if isinstance(msg, bytes):
+                    try:
+                        data = msgpack.unpackb(msg)
+                    except Exception:
+                        data = None
+                if not isinstance(data, dict):
+                    continue
+                audio = data.get("audio")
+                if audio:
+                    received += len(audio)
+                    yield audio
+                event = data.get("event")
+                if event == "finish":
+                    finished = True
+                    return
+                if event == "error":
+                    detail = data.get("error") or data.get("reason") or data.get("message") or "error event"
+                    raise FishPhraseError(f"Fish Audio error event: {str(detail)[:120]}", received)
+        except FishPhraseError:
+            self.mark_fish_ws_unhealthy(180.0)
+            raise
+        except Exception as exc:
+            if is_stale is not None and is_stale():
+                return
+            self.mark_fish_ws_unhealthy(180.0)
+            raise FishPhraseError(f"{type(exc).__name__}: {str(exc)[:120]}", received) from None
+        finally:
+            if not finished:
+                # A half-finished session leaves audio in flight on the socket: never reuse it.
+                self.close_warm_fish_ws()
+
+    def fallback_voice_available(self) -> bool:
+        """A non-Fish voice this machine can actually produce (checked once, cheaply)."""
+        cached = getattr(self, "_fallback_voice_cache", None)
+        if cached is not None:
+            return cached
+        ok = bool(getattr(getattr(self, "local_clone", None), "available", False))
+        if not ok:
+            try:
+                import importlib.util
+                ok = importlib.util.find_spec("edge_tts") is not None
+            except Exception:
+                ok = False
+        if not ok:
+            import shutil
+            ok = bool(shutil.which("espeak")) or (os.name == "nt" and bool(shutil.which("powershell")))
+        self._fallback_voice_cache = ok
+        return ok
+
+    def fallback_pcm(self, text: str) -> Optional[bytes]:
+        """The phrase in the fallback voice (no Fish) as 24 kHz 16-bit mono PCM, or None."""
+        audio = self.narrate(text, allow_fish=False)
+        if not audio:
+            return None
+        return pcm_from_audio(audio)
+
+    def _synthesize_windows_sapi(self, text: str) -> Optional[bytes]:
+        """Windows' built-in speech voice (System.Speech), always present on Windows."""
+        if os.name != "nt":
+            return None
+        import shutil
+        import tempfile
+        ps = shutil.which("powershell")
+        if not ps:
+            return None
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+            wav_path = tf.name
+        script = (
+            "Add-Type -AssemblyName System.Speech; "
+            "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+            "$v = $s.GetInstalledVoices() | Where-Object { $_.Enabled -and $_.VoiceInfo.Culture.Name -eq 'en-GB' } "
+            "| Select-Object -First 1; if ($v) { $s.SelectVoice($v.VoiceInfo.Name) }; "
+            "$s.Rate = 1; $s.SetOutputToWaveFile($env:JARVIS_SAPI_OUT); "
+            "$s.Speak([Console]::In.ReadToEnd()); $s.Dispose()"
+        )
+        try:
+            env = dict(os.environ, JARVIS_SAPI_OUT=wav_path)
+            p = subprocess.run([ps, "-NoProfile", "-NonInteractive", "-Command", script], input=text.encode("utf-8"),
+                               capture_output=True, timeout=15.0, env=env,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if p.returncode == 0 and os.path.exists(wav_path) and os.path.getsize(wav_path) > 44:
+                with open(wav_path, "rb") as f:
+                    return f.read()
+        except Exception:
+            pass
+        finally:
+            try:
+                os.unlink(wav_path)
+            except Exception:
+                pass
+        return None
+
     def _synthesize_fish_audio(self, text: str) -> Optional[bytes]:
         """Synthesize speech via Fish Audio API using free model s2.1-pro-free and reference voice ID."""
         if not self.fish_audio_available or not text or not text.strip():
@@ -1614,8 +1905,11 @@ class JarvisVoice:
             pass
         return None
 
-    def narrate(self, text: str) -> Optional[bytes]:
-        """Voice synthesis via Fish Audio API with edge-tts and local espeak fallbacks."""
+    def narrate(self, text: str, allow_fish: bool = True) -> Optional[bytes]:
+        """Voice synthesis via Fish Audio API with edge-tts, espeak and Windows speech fallbacks.
+
+        allow_fish=False skips Fish entirely: used once Fish has failed during a reply, so
+        every remaining phrase does not wait out another Fish timeout first."""
         if not text:
             return None
 
@@ -1624,7 +1918,7 @@ class JarvisVoice:
             return None
 
         # 1. Try Fish Audio cloud synthesis first
-        if self.fish_audio_available:
+        if allow_fish and self.fish_audio_available and self.is_fish_ws_healthy():
             audio = self._synthesize_fish_audio(clean_text)
             if audio:
                 return audio
@@ -1640,8 +1934,8 @@ class JarvisVoice:
         if audio:
             return audio
 
-        # 4. Reliable offline system TTS fallback
-        return self._synthesize_espeak(clean_text)
+        # 4. Offline system TTS: espeak, then the voice built into Windows
+        return self._synthesize_espeak(clean_text) or self._synthesize_windows_sapi(clean_text)
 
     def synthesize_speech_b64(self, text: str) -> Optional[str]:
         """Synthesize speech and return base64 audio data URL."""
@@ -1657,47 +1951,100 @@ class JarvisVoice:
         return f"data:{mime};base64,{b64}"
 
     def _speak_streaming(self, text: str, on_start: callable = None) -> bool:
-        """Play Fish Audio speech while it is still being generated. False means nothing was played."""
+        """Play speech phrase by phrase while it is generated. False means nothing was played.
+
+        Each phrase is one Fish Audio session. If Fish fails, the rest of the text continues in
+        the fallback voice from the first phrase the operator has not heard (a phrase counts as
+        heard once most of its audio arrived), so nothing is said twice.
+        """
         import shutil
         import struct
+        from core.interruptions import split_phrases, spoken_fraction_ok
         player = shutil.which("ffplay")
-        if not (player and self.fish_audio_available and self.fish_streaming_sdk_available and self.is_fish_ws_healthy()):
+        fish_ok = bool(self.fish_audio_available and self.fish_streaming_sdk_available and self.is_fish_ws_healthy())
+        if not player or not (fish_ok or self.fallback_voice_available()):
             return False
+        phrases = split_phrases(text)
+        report = {"phrases": len(phrases), "fish_phrases": 0, "fallback_phrases": 0, "fish_error": None,
+                  "resumed_at": None}
+        self.last_speak_report = report
         proc = None
-        stream = self.stream_fish_audio_pcm(text)
+        stopped = self._interrupted.is_set
+        play_clock = [0.0]
+
+        def write(pcm: bytes, rate: int = 24000):
+            nonlocal proc
+            if stopped():
+                return
+            tap = getattr(self, "playback_tap", None)
+            if tap is not None:
+                # When this audio should reach the speakers: ffplay buffers ahead of the
+                # speakers, so count it from the playback clock, not from the write.
+                now = time.time()
+                start = max(play_clock[0], now + (0.12 if proc is None else 0.0))
+                play_clock[0] = start + len(pcm) / (2.0 * rate)
+                try:
+                    tap(pcm, start, rate)
+                except Exception:
+                    pass
+            if proc is None:
+                proc = subprocess.Popen(
+                    [player, "-nodisp", "-autoexit", "-loglevel", "quiet", "-probesize", "32",
+                     "-analyzeduration", "0", "-f", "wav", "-i", "pipe:0"],
+                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                with self._playback_lock:
+                    self._current_player_proc = proc
+                # WAV header with an open-ended length: the total is unknown while streaming.
+                proc.stdin.write(b"RIFF" + struct.pack("<I", 0xFFFFFFFF) + b"WAVEfmt "
+                                 + struct.pack("<IHHIIHH", 16, 1, 1, rate, rate * 2, 2, 16)
+                                 + b"data" + struct.pack("<I", 0xFFFFFFFF))
+                if on_start:
+                    on_start()
+            proc.stdin.write(pcm)
+            proc.stdin.flush()
+
         try:
-            for pcm, rate in stream:
-                if proc is None:
-                    proc = subprocess.Popen(
-                        [player, "-nodisp", "-autoexit", "-loglevel", "quiet", "-probesize", "32",
-                         "-analyzeduration", "0", "-f", "wav", "-i", "pipe:0"],
-                        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                    )
-                    with self._playback_lock:
-                        self._current_player_proc = proc
-                    # WAV header with an open-ended length: the total is unknown while streaming.
-                    proc.stdin.write(b"RIFF" + struct.pack("<I", 0xFFFFFFFF) + b"WAVEfmt "
-                                     + struct.pack("<IHHIIHH", 16, 1, 1, rate, rate * 2, 2, 16)
-                                     + b"data" + struct.pack("<I", 0xFFFFFFFF))
-                    if on_start:
-                        on_start()
-                proc.stdin.write(pcm)
-                proc.stdin.flush()
+            for idx, phrase in enumerate(phrases):
+                if stopped():
+                    break
+                if fish_ok:
+                    got = 0
+                    try:
+                        for pcm in self.fish_phrase_pcm(phrase, is_stale=stopped):
+                            write(pcm)
+                            got += len(pcm)
+                        report["fish_phrases"] += 1
+                        continue
+                    except FishPhraseError as err:
+                        fish_ok = False
+                        got = max(got, err.received_bytes)
+                        report["fish_error"] = str(err)
+                        print(f"[jarvis_voice] Fish Audio failed mid-reply ({err}); continuing in the fallback voice.")
+                        if got and spoken_fraction_ok(got / 48000.0, phrase):
+                            report["resumed_at"] = idx + 1
+                            continue
+                        report["resumed_at"] = idx
+                if stopped():
+                    break
+                pcm = self.fallback_pcm(phrase)
+                if pcm:
+                    write(pcm)
+                    report["fallback_phrases"] += 1
         except Exception as e:
-            if not self._interrupted.is_set():
+            if not stopped():
                 print(f"[jarvis_voice] Streaming speech notice: {type(e).__name__}: {e}")
         finally:
-            stream.close()
             if proc is not None:
                 try:
                     proc.stdin.close()
                 except Exception:
                     pass
         if proc is None:
-            return self._interrupted.is_set()
+            return stopped()
         while proc.poll() is None:
-            if self._interrupted.is_set():
+            if stopped():
                 proc.kill()
                 break
             time.sleep(0.02)
@@ -1808,10 +2155,13 @@ class JarvisVoice:
                     return candidates[-1]
         return clean_q
 
-    def chat(self, question: str, target: Any = None, on_token: callable = None, image_path: str = None) -> dict:
+    def chat(self, question: str, target: Any = None, on_token: callable = None, image_path: str = None,
+             deadline: Optional[float] = None) -> dict:
         """
         Mode 1 or Mode 3 depending on whether target has findings.
-        Priority: NVIDIA NIM → Gemini → local SLM.
+        Priority: cloud providers in primary_llm order → local SLM.
+        deadline (time.monotonic()): the latest moment a model may still be asked to start
+        answering; None keeps the old per-provider timeouts.
         Returns {text, rate_limited, mode, error, show_panel, search_query, panel_payload}
         """
         # 1. System OS Skill execution check
@@ -1988,7 +2338,8 @@ class JarvisVoice:
         _process_final_text = self._process_final_text
 
         # Try cloud engines first (NVIDIA → Gemini)
-        cloud = self._ask_cloud(prompt, system, max_tokens=max_tok, on_token=on_token, image_path=image_path)
+        cloud = self._ask_cloud(prompt, system, max_tokens=max_tok, on_token=on_token, image_path=image_path,
+                                deadline=deadline)
         primary_text = cloud["text"]
 
         # Autonomous Cognitive Search Tool Resolution (ReAct turn)
@@ -2009,7 +2360,8 @@ class JarvisVoice:
                         f"[INSTRUCTIONS]: Ground your verbal debrief to Sir in the live search results above. "
                         f"Deliver an articulate, accurate answer with your characteristic wit. Do NOT emit [SEARCH: ...] again."
                     )
-                    second_cloud = self._ask_cloud(second_prompt, system, max_tokens=max_tok, on_token=on_token, image_path=image_path)
+                    second_cloud = self._ask_cloud(second_prompt, system, max_tokens=max_tok, on_token=on_token, image_path=image_path,
+                                                   deadline=(time.monotonic() + CHAT_TURN_BUDGET_S) if deadline is not None else None)
                     if second_cloud["text"]:
                         cloud = second_cloud
 
@@ -2030,7 +2382,8 @@ class JarvisVoice:
                         f"[INSTRUCTIONS]: Ground your verbal debrief in the YouTube results above. "
                         f"Deliver an articulate summary of what was found. Do NOT emit [YOUTUBE: ...] again."
                     )
-                    second_cloud = self._ask_cloud(second_prompt, system, max_tokens=max_tok, on_token=on_token, image_path=image_path)
+                    second_cloud = self._ask_cloud(second_prompt, system, max_tokens=max_tok, on_token=on_token, image_path=image_path,
+                                                   deadline=(time.monotonic() + CHAT_TURN_BUDGET_S) if deadline is not None else None)
                     if second_cloud["text"]:
                         cloud = second_cloud
 
@@ -2059,8 +2412,21 @@ class JarvisVoice:
                 "media_action": tactical_directives.get("media"),
             }
 
-        # Fall back to local SLM
-        slm_res = self._ask_slm(prompt, system, max_tokens=max_tok, timeout=180, num_ctx=8192, on_token=on_token)
+        # Fall back to local SLM, inside whatever is left of the turn's time budget
+        slm_timeout = 180
+        if deadline is not None:
+            slm_timeout = deadline - time.monotonic()
+        if slm_timeout < 1.5:
+            self.last_chat_report = list(getattr(self, "last_chat_report", []) or []) + [{"provider": "local", "outcome": "out_of_time"}]
+            slm_res = {"text": "", "error": True}
+        else:
+            slm_res = self._ask_slm_bounded(prompt, system, max_tokens=max_tok, timeout=slm_timeout, on_token=on_token)
+            slm_ok = bool(slm_res.get("text") and not slm_res.get("error"))
+            slm_timed_out = "timed out" in str(slm_res.get("text", "")).lower()
+            self.last_chat_report = list(getattr(self, "last_chat_report", []) or []) + [
+                {"provider": "local", "outcome": "ok" if slm_ok else ("timeout" if slm_timed_out else "unavailable")}]
+            if slm_res.get("error"):
+                slm_res = {"text": "", "error": True}
         if slm_res.get("text"):
             m_cog_search = re.search(r'\[\s*SEARCH\s*:\s*([^\]]+)\]', slm_res["text"], re.IGNORECASE)
             if m_cog_search and not live_search_intel:

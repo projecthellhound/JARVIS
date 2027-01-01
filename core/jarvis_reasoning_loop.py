@@ -17,6 +17,12 @@ import asyncio
 from typing import Dict, List, Any, Optional, Callable, Tuple
 
 from core.event_bus import get_event_bus, EventBus
+
+# Longest the tool-selection model may delay a request (all providers together).
+PLANNER_BUDGET_S = 4.0
+PLAN_CACHE_S = 20.0
+_PLAN_CACHE: Dict[Any, Any] = {}
+_PLAN_CACHE_LOCK = threading.Lock()
 from core.task_manager import get_task_manager, TaskManager
 from core.task import Task, TaskType, TaskFinding
 
@@ -220,15 +226,17 @@ class JarvisCognitiveLoop:
         self.bus.emit("open_live_news", {})
         return {"success": True, "debrief": f"Accessing 24/7 global SIGINT broadcast network, {sal}."}
 
-    def _ask_cloud(self, prompt: str, system: str, max_tokens: int = 250, timeout: Optional[float] = None) -> Dict[str, Any]:
-        """Try cloud LLMs via voice engine in priority order (Groq -> NVIDIA NIM -> Gemini)."""
+    def _ask_cloud(self, prompt: str, system: str, max_tokens: int = 250, timeout: Optional[float] = None,
+                   deadline: Optional[float] = None) -> Dict[str, Any]:
+        """Try cloud LLMs via voice engine in priority order (Groq -> NVIDIA NIM -> Gemini).
+        deadline (time.monotonic()): the whole chain gives up by then, not each provider."""
         if self.voice and hasattr(self.voice, "_ask_cloud"):
-            return self.voice._ask_cloud(prompt, system, max_tokens=max_tokens, timeout=timeout)
+            return self.voice._ask_cloud(prompt, system, max_tokens=max_tokens, timeout=timeout, deadline=deadline)
         try:
             from narrative.jarvis_voice import get_jarvis_voice
             voice = get_jarvis_voice()
             if hasattr(voice, "_ask_cloud"):
-                return voice._ask_cloud(prompt, system, max_tokens=max_tokens, timeout=timeout)
+                return voice._ask_cloud(prompt, system, max_tokens=max_tokens, timeout=timeout, deadline=deadline)
         except Exception:
             pass
         return {"text": "", "rate_limited": False, "engine": None}
@@ -359,7 +367,25 @@ class JarvisCognitiveLoop:
         """
         Decomposes complex user prompts into a structured multi-step tactical plan using unified LLM tool selection.
         Falls back gracefully to heuristic parsing if cloud/SLM inference fails or times out.
+
+        One request reaches this twice (the desktop's skill check, then chat's), so the plan is
+        remembered for a few seconds: the second call costs nothing instead of another model call.
         """
+        import copy
+        key = ((user_text or "").strip(), active_location or "")
+        now = time.monotonic()
+        with _PLAN_CACHE_LOCK:
+            hit = _PLAN_CACHE.get(key)
+            if hit and now - hit[0] < PLAN_CACHE_S:
+                return copy.deepcopy(hit[1])
+        steps = self._analyze_goal_uncached(user_text, active_location)
+        with _PLAN_CACHE_LOCK:
+            _PLAN_CACHE[key] = (time.monotonic(), copy.deepcopy(steps))
+            for k in [k for k, v in _PLAN_CACHE.items() if now - v[0] >= PLAN_CACHE_S]:
+                _PLAN_CACHE.pop(k, None)
+        return steps
+
+    def _analyze_goal_uncached(self, user_text: str, active_location: Optional[str] = None) -> List[Dict[str, Any]]:
         text_strip = (user_text or "").strip()
         if not text_strip or self.is_conversational_query(text_strip):
             return []
@@ -404,10 +430,16 @@ Rules:
 
         res_text = ""
         try:
-            cloud = self._ask_cloud(prompt, sys_prompt, max_tokens=250, timeout=4.0)
+            # Tool selection runs before the reply itself, so it gets one short budget in total:
+            # with providers down or slow, the request goes on without tools instead of waiting
+            # several seconds per provider.
+            deadline = time.monotonic() + PLANNER_BUDGET_S
+            cloud = self._ask_cloud(prompt, sys_prompt, max_tokens=250, timeout=min(4.0, PLANNER_BUDGET_S),
+                                    deadline=deadline)
             res_text = cloud.get("text", "")
-            if not res_text:
-                slm_res = self._ask_slm(prompt, sys_prompt, max_tokens=250, timeout=3.5)
+            left = deadline - time.monotonic()
+            if not res_text and left > 1.0:
+                slm_res = self._ask_slm(prompt, sys_prompt, max_tokens=250, timeout=min(3.5, left))
                 res_text = slm_res.get("text", "")
         except Exception:
             pass

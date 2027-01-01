@@ -720,6 +720,7 @@ class JarvisSupervisor:
             write_audit("plan", task_id=plan_id, goal=text, steps=steps)
             if self._loop_wanted(steps):
                 loop_id = self._start_loop(text, context, world_lines=await self._world_lines())
+                self._note_parent(loop_id, plan_id)
                 if plan_id in self._meta:
                     self._meta[plan_id]["children"] = [loop_id]
                 task = self.active.get(loop_id)
@@ -739,9 +740,10 @@ class JarvisSupervisor:
         if not steps:
             return []
         if len(steps) == 1:
-            return [self._spawn(steps[0]["agent"], steps[0]["goal"], context)]
+            return [self._spawn(steps[0]["agent"], steps[0]["goal"], context, parent=parent)]
         if any(s.get("uses_previous") for s in steps):
             chain_id = f"chain-{uuid.uuid4().hex[:8]}"
+            self._note_parent(chain_id, parent)
             self._meta[chain_id] = {"agent": "supervisor", "goal": text, "context": _json_safe(context),
                                     "started": time.time()}
             self.active[chain_id] = asyncio.create_task(self._run_chain(chain_id, text, steps, context),
@@ -749,15 +751,17 @@ class JarvisSupervisor:
             write_audit("dispatch_chain", task_id=chain_id, goal=text, steps=steps)
             return [chain_id]
         # Independent steps: run in parallel, merge the answers into one line.
-        ids = [self._spawn(s["agent"], s["goal"], context, announce=False) for s in steps]
         group_id = f"group-{uuid.uuid4().hex[:8]}"
+        self._note_parent(group_id, parent)
+        ids = [self._spawn(s["agent"], s["goal"], context, announce=False, parent=group_id) for s in steps]
         self.active[group_id] = asyncio.create_task(self._merge_group(group_id, ids), name=f"group:{group_id}")
         return ids
 
     def _spawn(self, name: str, goal: str, context: dict, *, announce: bool = True,
-               task_id: Optional[str] = None) -> str:
+               task_id: Optional[str] = None, parent: Optional[str] = None) -> str:
         cls = self.registry[name]
         task_id = task_id or f"{name}-{uuid.uuid4().hex[:8]}"
+        self._note_parent(task_id, parent)
         agent: BaseAgent = cls(self.event_bus, task_id, name=name, goal=goal)
         ctx = dict(context)
         if self.pending:  # lets e.g. EmailAgent edit a draft that is still awaiting confirmation
@@ -1091,7 +1095,7 @@ class JarvisSupervisor:
                     ctx["previous"] = {"agent": steps[i - 1]["agent"], "summary": previous.summary,
                                        "data": previous.data}
                 step_id = f"{step['agent']}-{uuid.uuid4().hex[:8]}"
-                self._spawn(step["agent"], step["goal"], ctx, announce=last, task_id=step_id)
+                self._spawn(step["agent"], step["goal"], ctx, announce=last, task_id=step_id, parent=chain_id)
                 if chain_id in self._meta:
                     self._meta[chain_id]["children"] = [step_id]
                 task = self.active.get(step_id)
@@ -1157,13 +1161,17 @@ class JarvisSupervisor:
         matches = [tid for tid in ids if self.pending[tid]["agent"] == agent]
         return matches[-1] if matches else None
 
-    async def cancel(self, task_id: Optional[str] = None, reason: str = "cancel") -> bool:
-        """Cancel a running task (default: the most recent). Calls the agent's on_cancel hook."""
+    async def cancel(self, task_id: Optional[str] = None, reason: str = "cancel", quiet: bool = False) -> bool:
+        """Cancel a running task (default: the most recent). Calls the agent's on_cancel hook.
+
+        quiet: say nothing about it (the operator replaced the request with a corrected one,
+        and hearing "Cancelled ..." before the new answer would be noise)."""
         if task_id is None:
             task_id = next(reversed(self.active), None) if self.active else None
         task = self.active.get(task_id) if task_id else None
         if task is None or task.done():
-            self.narration.enqueue("There's nothing running to cancel", PRIORITY_FAILURE, kind="failure")
+            if not quiet:
+                self.narration.enqueue("There's nothing running to cancel", PRIORITY_FAILURE, kind="failure")
             return False
         meta = self._meta.get(task_id, {})
         agent = self._agents.get(task_id)
@@ -1181,10 +1189,31 @@ class JarvisSupervisor:
         self.narration.finish_task(task_id)
         write_audit("cancelled" if reason == "cancel" else "undone", task_id=task_id, agent=meta.get("agent"),
                     goal=meta.get("goal"))
+        if quiet:
+            return True
         what = "Undone; it was not sent" if reason == "undo" else f"Cancelled '{_short(meta.get('goal') or 'the last task', 50)}'"
         self.narration.enqueue(what, PRIORITY_RESULT, kind="result", task_id=f"{task_id}-cancel",
                                context={"agent": meta.get("agent")})
         return True
+
+    # ── Lineage: which request a task belongs to ───────────────
+    def _note_parent(self, task_id: Optional[str], parent: Optional[str]) -> None:
+        if not task_id or not parent or task_id == parent:
+            return
+        parents = self.__dict__.setdefault("_parents", {})
+        parents[task_id] = parent
+        if len(parents) > 2000:  # old entries are useless once their lines were spoken
+            for k in list(parents)[:1000]:
+                parents.pop(k, None)
+
+    def lineage(self, task_id: Optional[str]) -> set:
+        """The task and every task it was started under (plan, chain, group, loop)."""
+        out, cur = set(), task_id
+        parents = self.__dict__.get("_parents", {})
+        while cur and cur not in out and len(out) < 12:
+            out.add(cur)
+            cur = parents.get(cur)
+        return out
 
     async def _call_cancel_hook(self, agent: Any) -> None:
         hook = getattr(agent, "on_cancel", None)

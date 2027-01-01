@@ -90,6 +90,7 @@ class AgentBridge:
         speak_fn: Callable[[str], Any],
         *,
         display_fn: Optional[Callable[[str], Any]] = None,
+        display_only_fn: Optional[Callable[[str], Any]] = None,
         is_busy_fn: Optional[Callable[[], bool]] = None,
         salutation_fn: Optional[Callable[[], Optional[str]]] = None,
         phrase_fn: Optional[Callable[[str, dict], str]] = None,
@@ -119,6 +120,8 @@ class AgentBridge:
         self.busy_wait_max = busy_wait_max
         self.busy_poll = busy_poll
         self._stopping = threading.Event()
+        self._display_only_fn = display_only_fn
+        self._speech_gen = 0  # bumped by silence(): a line still waiting to be spoken is then only shown
 
         self.narration = NarrationQueue(
             event_bus,
@@ -127,6 +130,8 @@ class AgentBridge:
             **(narration_kwargs or {}),
         )
         self.supervisor = JarvisSupervisor(event_bus, self.narration, registry)
+        self.narration.display_only_fn = display_only_fn
+        self.narration.lineage_fn = self.supervisor.lineage
 
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
@@ -212,6 +217,40 @@ class AgentBridge:
             return BridgeOutcome(True, "agents", list(task_ids))
         return BridgeOutcome(False)
 
+    # ── Interruptions (called from desktop threads) ─────────────
+    def silence(self, mute_ids=(), drop_ids=()) -> None:
+        """Clear queued agent speech. Later lines of mute_ids are shown, not spoken; later
+        lines of drop_ids are discarded. Returns at once."""
+        self._speech_gen += 1
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(self.narration.silence, tuple(mute_ids), tuple(drop_ids))
+        except RuntimeError:
+            pass
+
+    def cancel_tasks(self, task_ids, timeout: float = 1.0) -> None:
+        """Stop the agent work of a replaced request without announcing it."""
+        if not self.is_running():
+            return
+        ids = [t for t in task_ids if t]
+        if not ids:
+            return
+
+        async def _cancel_all():
+            for tid in ids:
+                try:
+                    await self.supervisor.cancel(tid, quiet=True)
+                except Exception:
+                    pass
+
+        fut = asyncio.run_coroutine_threadsafe(_cancel_all(), self._loop)
+        try:
+            fut.result(timeout=timeout)
+        except Exception:
+            pass
+
     def pending_task_ids(self) -> List[str]:
         if not self.is_running():
             return []
@@ -243,6 +282,7 @@ class AgentBridge:
         holding push-to-talk; barge-in during this line is handled by the app's
         own cancel path, which interrupts the underlying speak call.
         """
+        gen = self._speech_gen
         if self._is_busy_fn is not None:
             deadline = time.monotonic() + self.busy_wait_max
             while not self._stopping.is_set() and time.monotonic() < deadline:
@@ -253,6 +293,14 @@ class AgentBridge:
                     break
                 time.sleep(self.busy_poll)
         if self._stopping.is_set():
+            return
+        if gen != self._speech_gen:
+            # The operator said "stop" while this line waited its turn: show it, don't say it.
+            if self._display_only_fn is not None:
+                try:
+                    self._display_only_fn(text)
+                except Exception:
+                    pass
             return
         if self._display_fn is not None:
             try:

@@ -38,6 +38,7 @@ class _Line:
     context: dict
     created_at: float = 0.0
     filler_epoch: int = 0  # for filler: the task's update epoch when it was generated
+    seq: int = 0  # queue order, used to clear everything queued before silence()
 
 
 @dataclass
@@ -87,6 +88,14 @@ class NarrationQueue:
         self._backlog: list[tuple[int, _Line]] = []  # lines enqueued before start()
         self._backlog_lock = threading.Lock()
         self._concluded: set[str] = set()  # task_ids whose final answer was already spoken
+        # Operator said "stop" / corrected the request (see silence()).
+        self._silenced_seq: int = -1
+        self._muted: set[str] = set()     # lines for these requests are shown, not spoken
+        self._dropped: set[str] = set()   # lines for these requests are discarded
+        # Optional hooks set by the owner: show a line without speaking it, and map a task id
+        # to the ids of the request it belongs to (plan / chain / group / loop).
+        self.display_only_fn: Optional[Callable[[str], Any]] = None
+        self.lineage_fn: Optional[Callable[[Optional[str]], set]] = None
 
         event_bus.subscribe("agent_progress", self._on_progress_event)
 
@@ -214,7 +223,39 @@ class NarrationQueue:
     # ── Queue plumbing ──────────────────────────────────────────
     def _put(self, priority: int, line: _Line) -> None:
         line.created_at = self._loop.time() if self._loop else 0.0
-        self._queue.put_nowait((priority, next(self._seq), line))
+        line.seq = next(self._seq)
+        self._queue.put_nowait((priority, line.seq, line))
+
+    def silence(self, mute_ids=(), drop_ids=()) -> None:
+        """Clear queued speech now. Loop-thread only (the bridge schedules it there).
+
+        Every line already queued is dropped. Later lines of the requests in mute_ids are
+        shown but not spoken ("stop" silences a reply, it does not hide its answer); later
+        lines of drop_ids are discarded (that request was replaced by a corrected one).
+        """
+        self._silenced_seq = next(self._seq)
+        # The pause between lines is for lines that finished; after a cut the operator is
+        # waiting (a corrected request's answer should come at once).
+        self._last_spoken_at = None
+        self._muted.update(i for i in mute_ids if i)
+        self._dropped.update(i for i in drop_ids if i)
+        for tid in list(self._tasks):
+            if self._related(tid, set(mute_ids) | set(drop_ids)):
+                self.finish_task(tid)  # no filler for a silenced request
+        with self._backlog_lock:
+            self._backlog.clear()
+
+    def _related(self, task_id: Optional[str], ids: set) -> bool:
+        if not task_id or not ids:
+            return False
+        family = {task_id}
+        if self.lineage_fn is not None:
+            try:
+                family = set(self.lineage_fn(task_id)) | family
+            except Exception:
+                pass
+        base = task_id.rsplit("-cancel", 1)[0]
+        return bool(family & ids) or base in ids
 
     def stop(self) -> None:
         self._running = False
@@ -247,6 +288,15 @@ class NarrationQueue:
                 break
             if self._is_stale(line):
                 continue
+            if line.seq < self._silenced_seq:
+                continue  # queued before "stop": cleared
+            if self._related(line.task_id, self._dropped):
+                continue
+            if self._related(line.task_id, self._muted):
+                if line.kind in ("result", "failure", "confirmation") and line.task_id:
+                    self._concluded.add(line.task_id)
+                await self._show_only(line)
+                continue
             if line.kind == "filler":
                 state = self._tasks.get(line.task_id)
                 if state:
@@ -269,7 +319,19 @@ class NarrationQueue:
         except Exception as exc:
             print(f"[narration] TTS failed ({type(exc).__name__})")
         finally:
-            self._last_spoken_at = self._loop.time()
+            if line.seq >= self._silenced_seq:  # not cut off by "stop" / a correction
+                self._last_spoken_at = self._loop.time()
+
+    async def _show_only(self, line: _Line) -> None:
+        fn = self.display_only_fn
+        if fn is None or line.kind == "filler":
+            return
+        try:
+            text = await self._phrase(line.fact, {"kind": line.kind, "task_id": line.task_id, **line.context})
+            if text:
+                await asyncio.to_thread(fn, text)
+        except Exception as exc:
+            print(f"[narration] display failed ({type(exc).__name__})")
 
     async def _phrase(self, fact: str, context: dict) -> str:
         fn = self.persona_phrase_fn

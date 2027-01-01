@@ -561,8 +561,26 @@ def _stdout_explainer(res: Dict[str, Any]) -> str:
     return "; ".join(out[:4])[:_SUMMARY_MAX_CHARS]
 
 
+def _disk_without_psutil() -> str:
+    roots = [f"{d}:\\" for d in "CDEFGH" if os.path.exists(f"{d}:\\")] if os.name == "nt" else ["/"]
+    parts = []
+    for r in roots:
+        try:
+            u = shutil.disk_usage(r)
+        except OSError:
+            continue
+        parts.append(f"{r.rstrip(chr(92))} has {_human(u.free)} free of {_human(u.total)} "
+                     f"({100.0 * u.used / u.total:.0f}% used)")
+    if not parts:
+        raise RuntimeError("disk figures unavailable")
+    return "; ".join(parts)
+
+
 def explain_disk(_res: Optional[dict] = None) -> str:
-    import psutil
+    try:
+        import psutil
+    except ImportError:
+        return _disk_without_psutil()
     parts = []
     worst = None
     for part in psutil.disk_partitions(all=False):
@@ -593,8 +611,145 @@ def explain_disk(_res: Optional[dict] = None) -> str:
     return text
 
 
+def _powershell_lines(script: str, timeout: float = 8.0) -> List[str]:
+    """Run a read-only PowerShell snippet and return its output lines ([] on any failure)."""
+    import subprocess
+    exe = shutil.which("powershell") or shutil.which("pwsh")
+    if not exe:
+        return []
+    try:
+        p = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True,
+                           timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return [l.strip() for l in p.stdout.decode("utf-8", "ignore").splitlines() if l.strip()]
+    except Exception:
+        return []
+
+
+def _windows_process_working_sets() -> Optional[List[Tuple[str, int]]]:
+    """(image name, working set bytes) of every process, from one NtQuerySystemInformation
+    call (the same source Task Manager and psutil use; a few ms). 64-bit Windows only;
+    None when unavailable."""
+    import ctypes
+    import struct
+    if struct.calcsize("P") != 8:
+        return None
+    try:
+        ntdll = ctypes.WinDLL("ntdll")
+        size = 1 << 20
+        for _ in range(6):
+            buf = ctypes.create_string_buffer(size)
+            need = ctypes.c_ulong(0)
+            status = ntdll.NtQuerySystemInformation(5, buf, ctypes.c_ulong(size), ctypes.byref(need)) & 0xFFFFFFFF
+            if status == 0xC0000004:  # STATUS_INFO_LENGTH_MISMATCH: processes appeared meanwhile
+                size = max(need.value, size) * 2
+                continue
+            if status != 0:
+                return None
+            break
+        else:
+            return None
+        raw, off, rows = buf.raw, 0, []
+        while off < len(raw):
+            nxt = struct.unpack_from("<I", raw, off)[0]
+            name_len = struct.unpack_from("<H", raw, off + 56)[0]
+            name_ptr = struct.unpack_from("<Q", raw, off + 64)[0]
+            name = ctypes.wstring_at(name_ptr, name_len // 2) if name_ptr else "System Idle Process"
+            working_set = struct.unpack_from("<Q", raw, off + 144)[0]
+            rows.append((name, int(working_set)))
+            if not nxt:
+                break
+            off += nxt
+        return rows or None
+    except Exception:
+        return None
+
+
+def _memory_windows_fast() -> Optional[str]:
+    """Windows memory figures without PowerShell's start-up cost: totals from
+    GlobalMemoryStatusEx, per-program working sets from tasklist. None if either fails."""
+    import csv
+    import ctypes
+    import subprocess
+
+    class _MemStatus(ctypes.Structure):
+        _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+    try:
+        st = _MemStatus()
+        st.dwLength = ctypes.sizeof(_MemStatus)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            return None
+        total, used = int(st.ullTotalPhys), int(st.ullTotalPhys - st.ullAvailPhys)
+    except Exception:
+        return None
+    agg: Dict[str, int] = {}
+    rows = _windows_process_working_sets()
+    if rows is None:
+        try:
+            out = subprocess.run(["tasklist", "/fo", "csv", "/nh"], capture_output=True, timeout=5,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        except Exception:
+            return None
+        rows = []
+        for row in csv.reader(out.stdout.decode(errors="replace").splitlines()):
+            digits = re.sub(r"\D", "", row[4]) if len(row) >= 5 else ""  # "123,456 K" in any locale
+            if digits:
+                rows.append((row[0], int(digits) * 1024))
+    for image, ws in rows:
+        name = re.sub(r"\.exe$", "", image, flags=re.I)
+        agg[name] = agg.get(name, 0) + ws
+    if not total or not agg:
+        return None
+    top = sorted(agg.items(), key=lambda kv: -kv[1])[:3]
+    return (f"{100.0 * used / total:.0f}% of memory in use ({_human(used)} of {_human(total)}); "
+            f"biggest users: " + ", ".join(f"{n} ({_human(b)})" for n, b in top))
+
+
+def _memory_without_psutil() -> str:
+    """Memory in use and the biggest users, from the OS itself (psutil is optional)."""
+    if os.name == "nt":
+        fast = _memory_windows_fast()
+        if fast:
+            return fast
+        lines = _powershell_lines(
+            "$os = Get-CimInstance Win32_OperatingSystem; "
+            "\"TOTAL`t$($os.TotalVisibleMemorySize * 1KB)`t$($os.FreePhysicalMemory * 1KB)\"; "
+            "Get-Process | Group-Object ProcessName | ForEach-Object { "
+            "\"$($_.Name)`t$(($_.Group | Measure-Object WorkingSet64 -Sum).Sum)\" }")
+        total = free = 0
+        agg: Dict[str, int] = {}
+        for line in lines:
+            parts = line.split("\t")
+            try:
+                if parts[0] == "TOTAL" and len(parts) == 3:
+                    total, free = int(float(parts[1])), int(float(parts[2]))
+                elif len(parts) == 2:
+                    agg[parts[0]] = int(float(parts[1] or 0))
+            except ValueError:
+                continue
+        if not total:
+            raise RuntimeError("memory figures unavailable")
+        used = total - free
+        top = sorted(agg.items(), key=lambda kv: -kv[1])[:3]
+        return (f"{100.0 * used / total:.0f}% of memory in use ({_human(used)} of {_human(total)}); "
+                f"biggest users: " + ", ".join(f"{n} ({_human(b)})" for n, b in top))
+    info = {}
+    with open("/proc/meminfo") as f:
+        for line in f:
+            k, _, v = line.partition(":")
+            info[k] = int(v.split()[0]) * 1024
+    total, avail = info["MemTotal"], info.get("MemAvailable", info.get("MemFree", 0))
+    return f"{100.0 * (total - avail) / total:.0f}% of memory in use ({_human(total - avail)} of {_human(total)})"
+
+
 def explain_memory(_res: Optional[dict] = None) -> str:
-    import psutil
+    try:
+        import psutil
+    except ImportError:
+        return _memory_without_psutil()
     vm = psutil.virtual_memory()
     procs = []
     for p in psutil.process_iter(["name", "memory_info"]):
@@ -611,15 +766,57 @@ def explain_memory(_res: Optional[dict] = None) -> str:
 
 
 def explain_uptime(_res: Optional[dict] = None) -> str:
-    import psutil
-    secs = time.time() - psutil.boot_time()
+    try:
+        import psutil
+        secs = time.time() - psutil.boot_time()
+    except ImportError:
+        if os.name == "nt":
+            import ctypes
+            ctypes.windll.kernel32.GetTickCount64.restype = ctypes.c_ulonglong
+            secs = ctypes.windll.kernel32.GetTickCount64() / 1000.0
+        else:
+            with open("/proc/uptime") as f:
+                secs = float(f.read().split()[0])
     d, rem = divmod(int(secs), 86400)
     h, rem = divmod(rem, 3600)
     return f"Up for {d} day{'s' if d != 1 else ''}, {h} hour{'s' if h != 1 else ''}" if d else f"Up for {h} hours, {rem // 60} minutes"
 
 
+def _processes_without_psutil() -> str:
+    if os.name != "nt":
+        raise RuntimeError("process figures need psutil here")
+    lines = _powershell_lines(
+        "\"_Total`t$((Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -Filter \"Name='_Total'\").PercentProcessorTime)\"; "
+        "Get-CimInstance Win32_PerfFormattedData_PerfProc_Process | "
+        "Where-Object { $_.Name -ne 'Idle' -and $_.Name -ne '_Total' } | "
+        "ForEach-Object { \"$($_.Name)`t$($_.PercentProcessorTime)\" }")
+    cores = os.cpu_count() or 1
+    total, agg = None, {}
+    for line in lines:
+        name, _, pct = line.partition("\t")
+        try:
+            val = float(pct)
+        except ValueError:
+            continue
+        if name == "_Total":
+            if total is None:  # the first _Total line is the processor-wide figure
+                total = val
+            continue
+        base = re.sub(r"#\d+$", "", name)
+        agg[base] = agg.get(base, 0.0) + val / cores
+    if total is None:
+        raise RuntimeError("CPU figures unavailable")
+    top = [(c, n) for n, c in sorted(agg.items(), key=lambda kv: -kv[1])[:3] if c > 0.5]
+    if not top:
+        return f"CPU at {total:.0f}%; nothing is working hard right now"
+    return f"CPU at {total:.0f}%; busiest: " + ", ".join(f"{n} ({c:.0f}%)" for c, n in top)
+
+
 def explain_processes(_res: Optional[dict] = None) -> str:
-    import psutil
+    try:
+        import psutil
+    except ImportError:
+        return _processes_without_psutil()
     procs = [p for p in psutil.process_iter(["name", "pid"]) if p.info["pid"] not in (0,)
              and (p.info["name"] or "").lower() not in ("system idle process", "idle")]
     for p in procs:

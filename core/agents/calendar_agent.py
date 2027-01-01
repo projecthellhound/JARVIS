@@ -169,6 +169,8 @@ class CalendarAgent(BaseAgent):
                                     "('the board meeting'), search from today with days=14 and query.",
                      obj({"date": day, "days": {"type": "integer", "description": "How many days (default 1, max 14)"},
                           "query": {"type": "string", "description": "Only events whose text contains this"},
+                          "part_of_day": {"type": "string", "enum": ["morning", "afternoon", "evening"],
+                                          "description": "Only events starting in this part of the day"},
                           "calendar": calendar_all}, ("date",)),
                      "read", R, self.list_events, untrusted_output=True, progress="Checking your calendar"),
             ToolSpec("find_free_slot", "Find free time of a given length between working hours on a day (or the "
@@ -235,7 +237,8 @@ class CalendarAgent(BaseAgent):
         if re.search(r"\b(?:move|reschedule|schedule\s+(?!for|today|tomorrow)|book|add|create|cancel|delete|push|shift)\b", text) \
                 and not re.search(r"\b(?:what|show|list|any)\b", text):
             return AgentResult(status="failed", summary=NEEDS_MODEL_SUMMARY)
-        return await self._fallback_read({"tomorrow": "tomorrow" in text}, {})
+        part = next((p for p in _PARTS if re.search(rf"\b{p}\b", text)), None)
+        return await self._fallback_read({"tomorrow": "tomorrow" in text, "part": part}, {})
 
     @_calendar_errors
     async def _fallback_read(self, args: dict, ctx: dict) -> AgentResult:
@@ -243,7 +246,7 @@ class CalendarAgent(BaseAgent):
         tz, _ = await self._tz(cal)
         today = self._now().astimezone(tz).date()
         target = today + timedelta(days=1) if args.get("tomorrow") else today
-        return await self.list_events({"date": target.isoformat()}, {})
+        return await self.list_events({"date": target.isoformat(), "part_of_day": args.get("part")}, {})
 
     @classmethod
     def loop_context(cls) -> List[str]:
@@ -347,8 +350,15 @@ class CalendarAgent(BaseAgent):
         query = str(args.get("query") or "").strip().lower()
         if query:
             events = [e for e in events if query in f"{e['summary']} {e['location']} {e['description']}".lower()]
+        part = str(args.get("part_of_day") or "").strip().lower()
+        if part in _PARTS:
+            lo, hi = _PARTS[part]
+            events = [e for e in events if not e["all_day"] and e["start"] and lo <= e["start"].hour < hi]
         now = self._now().astimezone(tz)
         label = _day_label(start.date(), now) if days == 1 else f"in the {days} days from {_day_label(start.date(), now)}"
+        if part in _PARTS and days == 1:
+            day = label
+            label = {"today": f"this {part}", "tomorrow": f"tomorrow {part}"}.get(day, f"{day} in the {part}")
         if not events:
             self.say(f"No events {label}")
             return AgentResult(status="done", summary=f"Nothing on your calendar {label}.", data=[])
@@ -806,6 +816,10 @@ class CalendarAgent(BaseAgent):
 
 # ── helpers ─────────────────────────────────────────────────────
 _TZ_MEMORY: Dict[str, str] = {}
+
+
+# Hours (local, start inclusive, end exclusive) for "this morning" / "afternoon" / "evening".
+_PARTS = {"morning": (5, 12), "afternoon": (12, 17), "evening": (17, 24)}
 
 
 def _known_tz_name() -> str:

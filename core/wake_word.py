@@ -29,6 +29,9 @@ _wake_word_notice_logged = False
 @contextmanager
 def no_c_stderr():
     """Suppress C-level stderr output (e.g. libjack / libasound error spam)."""
+    if os.name == "nt" or sys.stderr is None:
+        yield
+        return
     sys.stderr.flush()
     try:
         devnull = os.open(os.devnull, os.O_WRONLY)
@@ -342,7 +345,7 @@ class WakeWordEngine:
 
     def start(self):
         """Start background microphone listening thread if hardware is present."""
-        if not self.hardware_mic_available or not self._model:
+        if not self.hardware_mic_available or not (self._model or self.audio_chunk_callback):
             if not _wake_word_notice_logged:
                 print("[wake_word] Engine running in browser Web Speech API fallback mode for JARVIS.")
             return
